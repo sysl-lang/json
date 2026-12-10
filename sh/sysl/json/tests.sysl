@@ -23,12 +23,12 @@ private read(text: string) -> Result[Json, Diagnostic] = parse(source_of("t.json
 // failure that only said `false` would leave the reader diffing by eye.
 private same(got: string, want: string, what: string, file: string = __FILE__, line: long = __LINE__)
     if got != want
-        print("\n")
-        print(what)
-        print("\nwanted:\n")
-        print(want)
-        print("got:\n")
-        print(got)
+        println("\n")
+        println(what)
+        println("\nwanted:\n")
+        println(want)
+        println("got:\n")
+        println(got)
 
     assert(got == want, what, file, line)
 end same

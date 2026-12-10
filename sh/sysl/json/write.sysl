@@ -8,7 +8,7 @@ import sysl.text.{StrBuilder, from_utf8, str_builder}
 // document, changes one member and writes it back needs both, and a program that builds a request
 // body needs only this.
 //
-// **The compact form is the `Display`**, so `j.to_string()`, `print(j)` and `s"$j"` all produce JSON. That
+// **The compact form is the `Display`**, so `j.to_string()`, `println(j)` and `s"$j"` all produce JSON. That
 // is the rendering a wire wants -- no spaces anywhere, which is what every other encoder means by
 // compact -- and it is the one that round-trips: `parse(source_of("x", j.to_string()))` reads back what `j`
 // held, for every value this package can hold.
@@ -19,7 +19,7 @@ import sysl.text.{StrBuilder, from_utf8, str_builder}
 
 /** The value as JSON, compactly: no space between anything.
  *
- * Rendering goes through the sink rather than building a string, so `print(j)` writes a large
+ * Rendering goes through the sink rather than building a string, so `println(j)` writes a large
  * document straight to the output with nothing assembled in the middle. `j.to_string()` is the same
  * rendering into a buffer, for a caller that wants the text.
  */
@@ -119,7 +119,7 @@ end with_point
  * An empty array and an empty object stay on one line as `[]` and `{}`, because the alternative
  * spends two lines saying there is nothing there.
  *
- *     print(pretty(j, 2))
+ *     println(pretty(j, 2))
  *
  *     {
  *       "name": "sysl",

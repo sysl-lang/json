@@ -50,11 +50,11 @@ main()
     val src = source_of("config.json", "{\"port\": 8080, \"tls\": true, \"tags\": [\"a\", \"b\"]}")
 
     parse(src) match
-        Err(d) -> print(d.render(src))
+        Err(d) -> println(d.render(src))
         Ok(doc) ->
-            print(doc.get("port").unwrap().as_int())       // Some(8080)
-            print(doc.get("tags").unwrap().len())          // 2
-            print(doc.get("missing"))                      // None
+            println(doc.get("port").unwrap().as_int())       // Some(8080)
+            println(doc.get("tags").unwrap().len())          // 2
+            println(doc.get("missing"))                      // None
 ```
 
 The caller builds the `Source` and keeps it, which is why `parse` takes one rather than a string: a
@@ -101,9 +101,9 @@ consumer that is only moving a number from one document to another.
 ```sysl
 val doc = parse(source_of("t.json", "{\"id\": 123456789012345678901234567890}")).unwrap()
 
-print(doc.get("id").unwrap().as_big().unwrap())
-print(to_string(to_bigint(doc.get("id").unwrap()).unwrap() + from_int(1)))
-print(from_bigint(pow(from_int(10), 30)).to_string())
+println(doc.get("id").unwrap().as_big().unwrap())
+println(to_string(to_bigint(doc.get("id").unwrap()).unwrap() + from_int(1)))
+println(from_bigint(pow(from_int(10), 30)).to_string())
 ```
 
 ```
@@ -134,11 +134,11 @@ none, so an accessor chain is safe to write against a document nobody has checke
 
 ## Writing
 
-The compact rendering is the `Display`, so `j.to_string()`, `print(j)` and `s"$j"` all produce JSON:
+The compact rendering is the `Display`, so `j.to_string()`, `println(j)` and `s"$j"` all produce JSON:
 
 ```sysl
-print(doc)                    // {"port":8080,"tls":true,"tags":["a","b"]}
-print(pretty(doc, 2))
+println(doc)                    // {"port":8080,"tls":true,"tags":["a","b"]}
+println(pretty(doc, 2))
 ```
 
 ```json
@@ -171,7 +171,7 @@ o.put_int("port", 8080)
 o.put_bool("tls", true)
 o.put("tags", array_of_str(["systems", "small"]))
 
-print(o.finish())
+println(o.finish())
 ```
 
 `put`/`push` take a `Json`; the `put_*`/`push_*` families take the value and leave the representation

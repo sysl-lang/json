@@ -40,7 +40,7 @@ const max_depth: usize = 128
  *
  *     parse(src) match
  *         Ok(j) -> ...
- *         Err(d) -> print(d.render(src))
+ *         Err(d) -> println(d.render(src))
  *
  * The whole input has to be one value: trailing text after it is refused, which is what makes this a
  * reader for documents rather than for a stream of them.
