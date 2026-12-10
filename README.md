@@ -52,9 +52,9 @@ main()
     parse(src) match
         Err(d) -> println(d.render(src))
         Ok(doc) ->
-            println(doc.get("port").unwrap().as_int())       // Some(8080)
-            println(doc.get("tags").unwrap().len())          // 2
-            println(doc.get("missing"))                      // None
+            println(doc.get("port").unwrap().as_int())     // Some(8080)
+            println(doc.get("tags").unwrap().len())        // 2
+            println(doc.get("missing"))                    // None
 ```
 
 The caller builds the `Source` and keeps it, which is why `parse` takes one rather than a string: a
@@ -137,7 +137,7 @@ none, so an accessor chain is safe to write against a document nobody has checke
 The compact rendering is the `Display`, so `j.to_string()`, `println(j)` and `s"$j"` all produce JSON:
 
 ```sysl
-println(doc)                    // {"port":8080,"tls":true,"tags":["a","b"]}
+println(doc)                  // {"port":8080,"tls":true,"tags":["a","b"]}
 println(pretty(doc, 2))
 ```
 
