@@ -19,8 +19,11 @@ import sysl.text.parse_real
 // inside a predicate (whose operands are evaluated with errors suppressed, so that an error makes the
 // predicate unknown), a soft error stops the item and yields nothing; otherwise it ends the whole
 // evaluation. A few are *hard* and end the evaluation whatever `silent` says: a variable the path
-// names that `vars` does not hold, `vars` not being an object, and a datetime method, which this
-// evaluator does not run.
+// names that `vars` does not hold, `vars` not being an object, and a datetime conversion or
+// comparison that needs the session time zone when `use_tz` is not set.
+//
+// A datetime method hands the string to the `JsonPathDatetimeHook` in the arguments and yields the
+// opaque datetime it makes; output gives the hook's text for it, as PostgreSQL's jsonb output does.
 //
 // The document is read through its `jsonb` view (`jsonb_of`): an object's members are ordered by key
 // length and then bytes and a repeated key keeps its last value, which is the order `.*`, `.**` and
@@ -31,19 +34,33 @@ import sysl.text.parse_real
  * error in strict mode, a non-numeric operand, a division by zero, a bad cast -- the way the
  * `silent` argument of PostgreSQL's `jsonb_path_*` functions does. The `@?` and `@@` operators are
  * silent.
+ *
+ * `datetime` makes, prints and compares the values of the datetime methods; `use_tz` allows the
+ * conversions and comparisons that need the session time zone, as the `jsonb_path_*_tz` functions
+ * do.
  */
 struct JsonPathArgs
     vars: Json
     silent: bool
+    datetime: &JsonPathDatetimeHook
+    use_tz: bool
 
     /** The same arguments with `vars` as the variables. */
-    with_vars(self, vars: Json) -> JsonPathArgs = JsonPathArgs(vars, self.silent)
+    with_vars(self, vars: Json) -> JsonPathArgs = JsonPathArgs(vars, self.silent, self.datetime, self.use_tz)
 
     /** The same arguments with errors silent or not. */
-    with_silent(self, silent: bool) -> JsonPathArgs = JsonPathArgs(self.vars, silent)
+    with_silent(self, silent: bool) -> JsonPathArgs = JsonPathArgs(self.vars, silent, self.datetime, self.use_tz)
 
-/** No variables, and errors raised: the defaults of PostgreSQL's `jsonb_path_*` functions. */
-json_path_args() -> JsonPathArgs = JsonPathArgs(Json.Obj(buf[Member]()), false)
+    /** The same arguments with `hook` for datetimes. */
+    with_datetime(self, hook: &JsonPathDatetimeHook) -> JsonPathArgs = JsonPathArgs(self.vars, self.silent, hook, self.use_tz)
+
+    /** The same arguments with the session time zone usable or not -- `jsonb_path_*_tz` when set. */
+    with_tz(self, use_tz: bool) -> JsonPathArgs = JsonPathArgs(self.vars, self.silent, self.datetime, use_tz)
+
+/** No variables, errors raised, PostgreSQL's datetimes in a UTC session (`pg_datetime()`) and no
+ * time zone usage: the defaults of PostgreSQL's `jsonb_path_*` functions.
+ */
+json_path_args() -> JsonPathArgs = JsonPathArgs(Json.Obj(buf[Member]()), false, pg_datetime(), false)
 
 /** Every item `path` yields from `doc`, in order -- `jsonb_path_query`. An error that `args.silent`
  * suppresses ends the evaluation and the items yielded until then are the answer, as in PostgreSQL.
@@ -103,9 +120,11 @@ private jp_eval_error(reason: string, message: string) -> JsonPathError = JsonPa
 
 // An item and, where it lies inside a document, variables or a generated object, the byte offset
 // of its `jsonb` storage within that base -- what `.keyvalue()` builds its `id` from. -1 is no offset.
+// A datetime is `dt`, with its text as `v`: what output and `.string()` give.
 private struct JpItem
     v: Json
     at: long
+    dt: Option[JsonPathDatetime]
 
 // The outcome of running an item: PostgreSQL's `jperNotFound`, `jperOk` and `jperError`, and an
 // abort -- an error that ends the whole evaluation, which PostgreSQL raises with `ereport`.
@@ -146,6 +165,8 @@ private struct JpCx
     abort: Option[JsonPathError]
     none: Buf[JpStep]
     regexes: Buf[JpRegexEntry]
+    datetime: &JsonPathDatetimeHook
+    use_tz: bool
 
 private struct JpOutcome
     res: JpRes
@@ -163,9 +184,9 @@ private jp_run(path: JsonPath, doc: Json, args: JsonPathArgs, want: bool) -> JpO
         return JpOutcome(JpRes.RAbort, items, Some(e))
 
     val root = jsonb_of(doc)
-    var cx = JpCx(path.strict, !path.strict, !args.silent, root, jsonb_of(args.vars), JpItem(root, 0), -1, 0, 2,
-        jp_has_keyvalue(path.expr), None, buf[JpStep](), buf[JpRegexEntry]())
-    val top = JpItem(root, 0)
+    var cx = JpCx(path.strict, !path.strict, !args.silent, root, jsonb_of(args.vars), JpItem(root, 0, None), -1, 0, 2,
+        jp_has_keyvalue(path.expr), None, buf[JpStep](), buf[JpRegexEntry](), args.datetime, args.use_tz)
+    val top = JpItem(root, 0, None)
 
     if path.strict && !want
         val all = buf[JpItem]()
@@ -208,7 +229,7 @@ private jp_next(cx: *JpCx, steps: Buf[JpStep], k: usize, v: JpItem, found: Buf[J
 
     JpRes.ROk
 
-private jp_value(v: Json) -> JpItem = JpItem(v, -1)
+private jp_value(v: Json) -> JpItem = JpItem(v, -1, None)
 
 // The head of a chain (or a whole expression with no accessors), followed by `steps`.
 private jp_base(cx: *JpCx, e: JpExpr, steps: Buf[JpStep], jb: JpItem, found: Buf[JpItem], want: bool) -> JpRes
@@ -225,7 +246,7 @@ private jp_base(cx: *JpCx, e: JpExpr, steps: Buf[JpStep], jb: JpItem, found: Buf
 
             cx.base_id = 0
 
-            val r = jp_next(cx, steps, 0, JpItem(cx.root, 0), found, want)
+            val r = jp_next(cx, steps, 0, JpItem(cx.root, 0, None), found, want)
 
             cx.base_id = saved
             r
@@ -261,7 +282,7 @@ private jp_variable(cx: *JpCx, name: string, steps: Buf[JpStep], found: Buf[JpIt
 
     if index < 0 then return jp_hard(cx, "undefined_object", s"could not find jsonpath variable \"$name\"")
 
-    val v = jp_child(cx, JpItem(cx.vars, 0), usize(index))
+    val v = jp_child(cx, JpItem(cx.vars, 0, None), usize(index))
     val saved = cx.base_id
 
     if v.v.is_array() || v.v.is_object() then cx.base_id = 1
@@ -332,16 +353,50 @@ private jp_step(cx: *JpCx, steps: Buf[JpStep], k: usize, jb: JpItem, found: Buf[
                 TTrue -> jp_next(cx, steps, k + 1, jb, found, want)
                 _ -> JpRes.RNotFound
         JsMethod(m) -> jp_method(cx, steps, k, m, jb, found, want, unwrap)
-        JsDecimal(p, s) -> jp_number(cx, steps, k, true, p, s, jb, found, want, unwrap)
-        JsDatetime(_) -> jp_hard(cx, "feature_not_supported", "jsonpath item method .datetime() is not supported by this evaluator")
-        JsTime(kind, _) ->
-            val name = kind match
-                JkTime -> "time"
-                JkTimeTz -> "time_tz"
-                JkTimestamp -> "timestamp"
-                JkTimestampTz -> "timestamp_tz"
+        JsDecimal(p, s) -> jp_number(cx, steps, k, true, p, s, if jb.dt.is_some() then jp_value(Json.Null) else jb, found, want, unwrap)
+        JsDatetime(template) -> jp_datetime(cx, steps, k, None, template, None, jb, found, want, unwrap)
+        JsTime(kind, precision) ->
+            val target = kind match
+                JkTime -> DkTime
+                JkTimeTz -> DkTimeTz
+                JkTimestamp -> DkTimestamp
+                JkTimestampTz -> DkTimestampTz
 
-            jp_hard(cx, "feature_not_supported", s"jsonpath item method .$name() is not supported by this evaluator")
+            jp_datetime(cx, steps, k, Some(target), None, precision, jb, found, want, unwrap)
+
+// `executeDateTimeMethod`: a string made a datetime by the hook. The hook's errors are soft, except
+// a conversion that needs the time zone (`feature_not_supported`), which PostgreSQL raises outright.
+private jp_datetime(cx: *JpCx, steps: Buf[JpStep], k: usize, target: Option[JsonPathDatetimeKind], template: Option[string],
+    precision: Option[JpNumber], jb: JpItem, found: Buf[JpItem], want: bool, unwrap: bool) -> JpRes
+    if unwrap && jb.dt.is_none() && jb.v.is_array() then return jp_unwrap_array(cx, steps, long(k), jb, found, want, false)
+
+    val name = target match
+        Some(t) -> json_path_datetime_method_name(t)
+        None -> "datetime"
+    val text = if jb.dt.is_some() then None else jb.v.as_str()
+
+    if text.is_none()
+        return jp_fail(cx, "invalid_argument_for_sql_json_datetime_function", s"jsonpath item method .$name() can only be applied to a string")
+
+    var p: Option[int] = None
+
+    precision match
+        Some(n) ->
+            val v = n.value.to_long()
+
+            if v.is_none() || v.unwrap() > 2147483647
+                return jp_fail(cx, "invalid_argument_for_sql_json_datetime_function",
+                    s"time precision of jsonpath item method .$name() is out of range for type integer")
+
+            p = Some(int(v.unwrap()))
+        None -> ()
+
+    cx.datetime.parse(text.unwrap(), target, template, p, cx.use_tz) match
+        Ok(d) -> jp_next(cx, steps, k + 1, JpItem(Json.Str(cx.datetime.format(d)), -1, Some(d)), found, want)
+        Err(e) ->
+            if e.reason == "feature_not_supported" then return jp_hard(cx, e.reason, e.message)
+
+            jp_fail(cx, e.reason, e.message)
 
 private jp_level(l: JpLevel) -> u32 = l match
     LvNum(n) -> n
@@ -670,9 +725,11 @@ private jp_predicate(cx: *JpCx, pred: JpPred, l: JpExpr, r: Option[JpExpr], jb: 
 
         for j in 0..<n
             val t = pred match
-                PdCmp(op) -> jp_compare(op, a.v, rs[j].v)
-                PdStarts -> jp_starts_with(a.v, rs[j].v)
-                PdRegex(pattern, flags) -> jp_like_regex(cx, a.v, pattern, flags)
+                PdCmp(op) -> jp_compare_items(cx, op, a, rs[j])
+                PdStarts -> if a.dt.is_some() || rs[j].dt.is_some() then JpTri.TUnknown else jp_starts_with(a.v, rs[j].v)
+                PdRegex(pattern, flags) -> if a.dt.is_some() then JpTri.TUnknown else jp_like_regex(cx, a.v, pattern, flags)
+
+            if t == JpTri.TAbort then return t
 
             if t == JpTri.TUnknown
                 if cx.strict then return JpTri.TUnknown
@@ -693,6 +750,35 @@ private jp_kind(v: Json) -> int = v match
     Arr(_) -> 4
     Obj(_) -> 4
     _ -> 2
+
+// `compareItems` with datetimes: two compare through the hook, a datetime and `null` are unequal,
+// and a datetime and anything else compare unknown. An error of the hook ends the evaluation.
+private jp_compare_items(cx: *JpCx, op: JpCmp, a: JpItem, b: JpItem) -> JpTri
+    if a.dt.is_none() && b.dt.is_none() then return jp_compare(op, a.v, b.v)
+
+    if a.dt.is_none() || b.dt.is_none()
+        val other = if a.dt.is_none() then a.v else b.v
+
+        if other.is_null() then return if op == JcNe then JpTri.TTrue else JpTri.TFalse
+
+        return JpTri.TUnknown
+
+    val c = cx.datetime.compare(a.dt.unwrap(), b.dt.unwrap(), cx.use_tz) match
+        Ok(Some(c)) -> c
+        Ok(None) -> return JpTri.TUnknown
+        Err(e) ->
+            jp_hard(cx, e.reason, e.message)
+            return JpTri.TAbort
+
+    val t = op match
+        JcEq -> c == 0
+        JcNe -> c != 0
+        JcLt -> c < 0
+        JcLe -> c <= 0
+        JcGt -> c > 0
+        JcGe -> c >= 0
+
+    if t then JpTri.TTrue else JpTri.TFalse
 
 /** PostgreSQL's `compareItems`: items of two different kinds compare unknown, except that `null`
  * is unequal to everything else; containers compare unknown; strings compare by bytes, which is
@@ -781,7 +867,20 @@ private jp_method_name(m: JpMethod) -> string = m match
 private jp_method(cx: *JpCx, steps: Buf[JpStep], k: usize, m: JpMethod, jb: JpItem, found: Buf[JpItem], want: bool, unwrap: bool) -> JpRes
     val name = jp_method_name(m)
 
-    if m == JmType then return jp_next(cx, steps, k + 1, jp_value(Json.Str(jb.v.type_name())), found, want)
+    if m == JmType
+        val t = jb.dt match
+            Some(d) -> json_path_datetime_type_name(d.kind)
+            None -> jb.v.type_name()
+
+        return jp_next(cx, steps, k + 1, jp_value(Json.Str(t)), found, want)
+
+    if m == JmDate then return jp_datetime(cx, steps, k, Some(DkDate), None, None, jb, found, want, unwrap)
+
+    // A datetime's `.string()` is its text. To the other methods it is neither a string nor a number
+    // nor a container, which is how they see `null`, and their errors read alike.
+    if jb.dt.is_some()
+        if m == JmString then return jp_next(cx, steps, k + 1, jp_value(jb.v), found, want)
+        if m != JmSize then return jp_method(cx, steps, k, m, jp_value(Json.Null), found, want, unwrap)
 
     if m == JmSize
         if jb.v.is_array() then return jp_next(cx, steps, k + 1, jp_value(Json.Int(long(jb.v.len()))), found, want)
@@ -792,8 +891,6 @@ private jp_method(cx: *JpCx, steps: Buf[JpStep], k: usize, m: JpMethod, jb: JpIt
             return jp_fail(cx, "sql_json_array_not_found", "jsonpath item method .size() can only be applied to an array")
 
         return jp_next(cx, steps, k + 1, jp_value(Json.Int(1)), found, want)
-
-    if m == JmDate then return jp_hard(cx, "feature_not_supported", "jsonpath item method .date() is not supported by this evaluator")
 
     if unwrap && jb.v.is_array() then return jp_unwrap_array(cx, steps, long(k), jb, found, want, false)
 
@@ -1137,7 +1234,7 @@ private jp_keyvalue(cx: *JpCx, steps: Buf[JpStep], k: usize, jb: JpItem, found: 
 
         cx.base_id = cx.next_id
         cx.next_id += 1
-        res = jp_next(cx, steps, k + 1, JpItem(Json.Obj(parts), 0), found, want)
+        res = jp_next(cx, steps, k + 1, JpItem(Json.Obj(parts), 0, None), found, want)
         cx.base_id = saved
 
         if jp_err(res) then return res
@@ -1200,9 +1297,9 @@ private jp_children(cx: *JpCx, jb: JpItem) -> Buf[JpItem]
 
     jb.v match
         Arr(items) ->
-            for i in 0..<items.len() do out.push(JpItem(items[i], if cx.track then at[i] else -1))
+            for i in 0..<items.len() do out.push(JpItem(items[i], if cx.track then at[i] else -1, None))
         Obj(ms) ->
-            for i in 0..<ms.len() do out.push(JpItem(ms[i].value, if cx.track then at[i] else -1))
+            for i in 0..<ms.len() do out.push(JpItem(ms[i].value, if cx.track then at[i] else -1, None))
         _ -> ()
 
     out
@@ -1213,9 +1310,9 @@ private jp_child(cx: *JpCx, jb: JpItem, i: usize) -> JpItem
         Obj(ms) -> ms[i].value
         _ -> jb.v
 
-    if !cx.track then return JpItem(v, -1)
+    if !cx.track then return JpItem(v, -1, None)
 
-    JpItem(v, jb_child_offsets(jb.v, if jb.at < 0 then 0 else jb.at)[i])
+    JpItem(v, jb_child_offsets(jb.v, if jb.at < 0 then 0 else jb.at)[i], None)
 
 // ---- `jsonb`'s storage layout, for `.keyvalue()`'s ids
 //

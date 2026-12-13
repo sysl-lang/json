@@ -89,6 +89,10 @@ private jp_eval_sqlstate(reason: string) -> Option[string] = reason match
     "undefined_object" -> Some("42704")
     "invalid_parameter_value" -> Some("22023")
     "feature_not_supported" -> Some("0A000")
+    "invalid_datetime_format" -> Some("22007")
+    "datetime_field_overflow" -> Some("22008")
+    "invalid_time_zone_displacement_value" -> Some("22009")
+    "invalid_argument_for_sql_json_datetime_function" -> Some("22031")
     _ -> None
 
 // ---- the path tree

@@ -1,0 +1,950 @@
+module sh.sysl.json.path
+
+import sysl.buf.{Buf, buf}
+import sysl.text.{StrBuilder, str_builder}
+
+// The datetime values of a path -- what `.datetime()`, `.date()`, `.time()`, `.time_tz()`,
+// `.timestamp()` and `.timestamp_tz()` yield -- and the hook that makes, prints and compares them.
+// The evaluator holds a datetime as an opaque `JsonPathDatetime` and asks the hook in
+// `JsonPathArgs` for everything else; `PgDatetime` is the hook shipped here, PostgreSQL 17's rules.
+
+/** The five datetime kinds, PostgreSQL's `date`, `time`, `timetz`, `timestamp` and `timestamptz`. */
+enum JsonPathDatetimeKind
+    DkDate
+    DkTime
+    DkTimeTz
+    DkTimestamp
+    DkTimestampTz
+
+/** What `.type()` answers for a datetime of the kind. */
+json_path_datetime_type_name(k: JsonPathDatetimeKind) -> string = k match
+    DkDate -> "date"
+    DkTime -> "time without time zone"
+    DkTimeTz -> "time with time zone"
+    DkTimestamp -> "timestamp without time zone"
+    DkTimestampTz -> "timestamp with time zone"
+
+/** The name of the item method that converts to the kind: `date`, `time`, `time_tz`, ... */
+json_path_datetime_method_name(k: JsonPathDatetimeKind) -> string = k match
+    DkDate -> "date"
+    DkTime -> "time"
+    DkTimeTz -> "time_tz"
+    DkTimestamp -> "timestamp"
+    DkTimestampTz -> "timestamp_tz"
+
+/** A datetime item. The evaluator reads only `kind`; `value` and `zone` belong to the hook that made
+ * the item. `PgDatetime` stores them as PostgreSQL does: a date is days since 2000-01-01; a time,
+ * microseconds since midnight; a timestamp, microseconds since 2000-01-01 00:00 local time; a
+ * timestamptz, microseconds since 2000-01-01 00:00 UTC. `zone` is the offset east of UTC in seconds
+ * that a timetz carries and that a timestamptz is printed with; it is 0 for the other kinds.
+ */
+struct JsonPathDatetime derives Eq
+    kind: JsonPathDatetimeKind
+    value: long
+    zone: long
+
+/** How a path's datetimes are made, printed and compared. The evaluator calls it for the datetime
+ * methods, for `.string()` and output (`format`), and for comparisons between two datetimes.
+ *
+ * An error the hook returns is soft -- `silent` and predicates suppress it -- unless its reason is
+ * `feature_not_supported`, which PostgreSQL raises for a conversion that needs the session time zone
+ * when `use_tz` is not set (`jsonb_path_*` rather than `jsonb_path_*_tz`); that one ends the
+ * evaluation whatever `silent` says.
+ */
+trait JsonPathDatetimeHook
+    /** `text` read as a datetime: by `template` (`.datetime(template)`) or by the default input
+     * formats, then converted to `target` (`None` for `.datetime()`, which keeps the kind read) and
+     * rounded to `precision` fractional digits when one is given (`.time(p)` and the like).
+     */
+    parse(self, text: string, target: Option[JsonPathDatetimeKind], template: Option[string], precision: Option[int], use_tz: bool) -> Result[JsonPathDatetime, JsonPathError]
+
+    /** The text of a datetime: what `.string()` gives and what output holds. */
+    format(self, d: JsonPathDatetime) -> string
+
+    /** `a` against `b`: negative, zero or positive, or `None` when the kinds do not compare. */
+    compare(self, a: JsonPathDatetime, b: JsonPathDatetime, use_tz: bool) -> Result[Option[int], JsonPathError]
+
+/** A session time zone, as `PgDatetime` consults it. Times are in microseconds since 2000-01-01;
+ * offsets are seconds east of UTC.
+ */
+trait JsonPathTimeZone
+    /** The offset in force at the instant `utc`. */
+    utc_offset(self, utc: long) -> long
+
+    /** The offset in force at the local wall-clock time `local`. */
+    local_offset(self, local: long) -> long
+
+/** A time zone with one offset all year, `seconds` east of UTC. */
+struct FixedTimeZone
+    seconds: long
+
+impl JsonPathTimeZone for FixedTimeZone
+    utc_offset(self, utc: long) -> long = self.seconds
+
+    local_offset(self, local: long) -> long = self.seconds
+
+/** PostgreSQL 17's datetimes as `jsonpath_exec.c` makes them, with `zone` as the session time zone.
+ *
+ * Without a template a text is read by the formats `executeDateTimeMethod` tries in turn: `yyyy-mm-dd`,
+ * then `HH24:MI:SS` with optional `.US` and `TZ`, then a date and such a time joined by a space or a
+ * `T`. A template is read as `to_timestamp` reads one in standard mode: its fields are `YYYY`, `YYY`,
+ * `YY`, `Y`, `Y,YYY`, `RRRR`, `RR`, `MM`, `MON`, `MONTH`, `DD`, `DDD`, `DAY`, `DY`, `J`, `HH`, `HH12`,
+ * `HH24`, `AM`, `PM`, `A.M.`, `P.M.`, `AD`, `BC`, `A.D.`, `B.C.`, `MI`, `SS`, `SSSS`, `SSSSS`, `MS`,
+ * `US`, `FF1` to `FF6`, `TZH`, `TZM`, `TZ`, `OF` and `FX`, each upper or lower case (and `Month`,
+ * `Mon`, `Day`, `Dy`), with an optional `FM` prefix; besides them only the separators `-./,':;`, a
+ * space and double-quoted text. `TZ` reads a numeric offset or one of the fixed-offset abbreviations
+ * of PostgreSQL's `Default` set listed in `dt_abbrevs`. Which fields the template has decides the
+ * kind: a date, a time, a time with a zone, a timestamp or a timestamp with a zone.
+ *
+ * Conversions follow PostgreSQL's casts; one that needs the session zone (a timestamptz to a date,
+ * time or timestamp, a date or timestamp to a timestamptz, a time to a timetz) is the error
+ * `feature_not_supported` unless `use_tz`. A precision above 6 is 6, as PostgreSQL makes it after its
+ * warning.
+ */
+struct PgDatetime
+    zone: &JsonPathTimeZone
+
+/** PostgreSQL's datetimes with the session time zone fixed at UTC. */
+pg_datetime() -> PgDatetime = PgDatetime(FixedTimeZone(0))
+
+/** PostgreSQL's datetimes with `zone` as the session time zone. */
+pg_datetime_in(zone: &JsonPathTimeZone) -> PgDatetime = PgDatetime(zone)
+
+impl JsonPathDatetimeHook for PgDatetime
+    parse(self, text: string, target: Option[JsonPathDatetimeKind], template: Option[string], precision: Option[int], use_tz: bool) -> Result[JsonPathDatetime, JsonPathError]
+        val read = template match
+            Some(t) -> dt_parse(text, dt_compile(t)?)?
+            None -> dt_parse_default(text, target)?
+        val d = dt_cast(self.zone, read, text, target, use_tz)?
+
+        precision match
+            Some(p) -> dt_round(d, if p > 6 then 6 else p)
+            None -> Ok(d)
+
+    format(self, d: JsonPathDatetime) -> string = dt_format(d)
+
+    compare(self, a: JsonPathDatetime, b: JsonPathDatetime, use_tz: bool) -> Result[Option[int], JsonPathError] =
+        dt_compare(self.zone, a, b, use_tz)
+
+// ---- the calendar
+
+private const DtDay: long = 86400000000
+private const DtSec: long = 1000000
+private const DtDateMin: long = -2451545
+private const DtDateEnd: long = 2145031949
+private const DtStampMin: long = -211813488000000000
+private const DtStampEnd: long = 9223371331200000000
+private const DtZoneLimit: long = 57540
+
+private dt_fdiv(a: long, b: long) -> long = if a >= 0 then a / b else -((-a + b - 1) / b)
+
+private dt_fmod(a: long, b: long) -> long = a - dt_fdiv(a, b) * b
+
+private dt_leap(y: long) -> bool = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
+
+private dt_month_days(y: long, m: long) -> long = m match
+    2 -> if dt_leap(y) then 29 else 28
+    4 -> 30
+    6 -> 30
+    9 -> 30
+    11 -> 30
+    _ -> 31
+
+// Days since 2000-01-01 of a date in the proleptic Gregorian calendar; `y` is astronomical (0 is 1 BC).
+private dt_days(y: long, m: long, d: long) -> long
+    val yy = if m <= 2 then y - 1 else y
+    val era = dt_fdiv(yy, 400)
+    val yoe = yy - era * 400
+    val mp = (m + 9) % 12
+    val doy = (153 * mp + 2) / 5 + d - 1
+    val doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+
+    era * 146097 + doe - 719468 - 10957
+
+// The year, month and day of a count of days since 2000-01-01.
+private dt_civil(days: long) -> (long, long, long)
+    val z = days + 10957 + 719468
+    val era = dt_fdiv(z, 146097)
+    val doe = z - era * 146097
+    val yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    val doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    val mp = (5 * doy + 2) / 153
+    val d = doy - (153 * mp + 2) / 5 + 1
+    val m = if mp < 10 then mp + 3 else mp - 9
+    val y = yoe + era * 400
+
+    (if m <= 2 then y + 1 else y, m, d)
+
+private dt_err(reason: string, message: string) -> JsonPathError = JsonPathError(reason, 0, message, None)
+
+private dt_format_error(message: string) -> JsonPathError = dt_err("invalid_datetime_format", message)
+
+private dt_overflow(text: string) -> JsonPathError = dt_err("datetime_field_overflow", s"date/time field value out of range: \"$text\"")
+
+private dt_needs_tz(from: string, to: string) -> JsonPathError =
+    dt_err("feature_not_supported", s"cannot convert value from $from to $to without time zone usage")
+
+// ---- templates
+
+private enum DtNodeKind
+    NkAction
+    NkSeparator
+    NkLiteral
+
+private struct DtNode
+    kind: DtNodeKind
+    key: string
+    ch: u8
+    fm: bool
+
+private dt_keywords() -> []const string =
+    ["Y,YYY", "YYYY", "YYY", "YY", "Y", "RRRR", "RR", "MONTH", "MON", "MM", "MI", "MS", "DDD", "DD", "DAY", "DY", "HH24",
+     "HH12", "HH", "A.M.", "P.M.", "AM", "PM", "A.D.", "B.C.", "AD", "BC", "SSSSS", "SSSS", "SS", "US", "FF1", "FF2", "FF3",
+     "FF4", "FF5", "FF6", "TZH", "TZM", "TZ", "OF", "J", "FX"]
+
+// Whether `c`, a slice of the template, spells keyword `k`: upper case, lower case, or capitalized.
+private dt_spells(c: string, k: string) -> bool
+    if c == k || c == k.to_lower() then return true
+
+    c.len > 1 && c.slice(0, 1) == k.slice(0, 1) && c.slice(1, c.len) == k.slice(1, k.len).to_lower()
+
+private dt_keyword_at(t: string, at: usize) -> Option[string]
+    for k in dt_keywords()
+        if at + k.len <= t.len && dt_spells(t.slice(at, at + k.len), k) then return Some(k)
+
+    None
+
+// `parse_format` in standard mode: keywords, the separators `-./,':;` and space, and quoted text.
+private dt_compile(t: string) -> Result[Buf[DtNode], JsonPathError]
+    val nodes = buf[DtNode]()
+    var i: usize = 0
+
+    while i < t.len
+        var fm = false
+
+        if i + 2 < t.len && dt_spells(t.slice(i, i + 2), "FM") && dt_keyword_at(t, i + 2).is_some()
+            fm = true
+            i += 2
+
+        dt_keyword_at(t, i) match
+            Some(k) ->
+                nodes.push(DtNode(NkAction, k, 0, fm))
+                i += k.len
+                continue
+            None -> ()
+
+        val c = t.bytes[i]
+
+        if c == u8('"')
+            i += 1
+
+            while i < t.len && t.bytes[i] != u8('"')
+                if t.bytes[i] == u8('\\') && i + 1 < t.len then i += 1
+
+                nodes.push(DtNode(NkLiteral, "", t.bytes[i], false))
+                i += 1
+
+            i += 1
+            continue
+
+        if !"-./,':; ".contains(t.slice(i, i + 1))
+            return Err(dt_format_error(s"invalid datetime format separator: \"${dt_char_at(t, i)}\""))
+
+        nodes.push(DtNode(NkSeparator, "", c, false))
+        i += 1
+
+    Ok(nodes)
+
+// The whole character starting at byte `i`.
+private dt_char_at(t: string, i: usize) -> string
+    var e = i + 1
+
+    while e < t.len && (t.bytes[e] & 0xC0) == 0x80 do e += 1
+
+    t.slice(i, e)
+
+private dt_is_digit_key(k: string) -> bool = k match
+    "MONTH" -> false
+    "MON" -> false
+    "DAY" -> false
+    "DY" -> false
+    "A.M." -> false
+    "P.M." -> false
+    "AM" -> false
+    "PM" -> false
+    "A.D." -> false
+    "B.C." -> false
+    "AD" -> false
+    "BC" -> false
+    "TZH" -> false
+    "TZ" -> false
+    "OF" -> false
+    "FX" -> false
+    _ -> true
+
+private dt_key_len(k: string) -> int = k match
+    "Y,YYY" -> 4
+    "YYYY" -> 4
+    "RRRR" -> 4
+    "YYY" -> 3
+    "DDD" -> 3
+    "MS" -> 3
+    "Y" -> 1
+    "US" -> 6
+    "SSSS" -> 5
+    "SSSSS" -> 5
+    "FF1" -> 1
+    "FF2" -> 2
+    "FF3" -> 3
+    "FF4" -> 4
+    "FF5" -> 5
+    "FF6" -> 6
+    "J" -> 7
+    _ -> 2
+
+// `is_next_separator`: whether what follows node `i` cannot be a digit, so that a number is read to
+// its end rather than to its field's width.
+private dt_next_is_separator(nodes: Buf[DtNode], i: usize) -> bool
+    if i + 1 >= nodes.len() then return true
+
+    val n = nodes[i + 1]
+
+    n.kind match
+        NkAction -> !dt_is_digit_key(n.key)
+        _ -> !(n.ch >= u8('0') && n.ch <= u8('9'))
+
+// The fields a template sets, as `TmFromChar` holds them; 0 is unset.
+private struct DtFields
+    year: long
+    bc: bool
+    mm: long
+    dd: long
+    ddd: long
+    j: long
+    hh: long
+    clock12: bool
+    pm: bool
+    am: bool
+    mi: long
+    ss: long
+    ssss: long
+    has_ssss: bool
+    ms: long
+    us: long
+    tzsign: int
+    tzh: long
+    tzm: long
+    gmtoff: Option[long]
+
+private struct DtScan
+    s: string
+    i: usize
+
+    rest(self) -> string = self.s.slice(self.i, self.s.len)
+
+    skip_spaces(*self)
+        while self.i < self.s.len && self.s.bytes[self.i] == u8(' ') do self.i += 1
+
+// `from_char_parse_int_len`: a number for field `key`, read to its end when `whole` or to `len`
+// characters otherwise; the value and the characters it took.
+private dt_int(sc: *DtScan, key: string, len: int, whole: bool) -> Result[(long, int), JsonPathError]
+    sc.skip_spaces()
+
+    val start = sc.i
+    val avail = sc.s.len - start
+    val limit: usize = if whole then avail else usize(len)
+
+    if !whole && avail < usize(len)
+        return Err(dt_format_error(s"source string too short for \"$key\" formatting field"))
+
+    var j = start
+    var neg = false
+
+    if j < start + limit && (sc.s.bytes[j] == u8('+') || sc.s.bytes[j] == u8('-'))
+        neg = sc.s.bytes[j] == u8('-')
+        j += 1
+
+    val digits_at = j
+    var v: long = 0
+    var big = false
+
+    while j < start + limit && sc.s.bytes[j] >= u8('0') && sc.s.bytes[j] <= u8('9')
+        if v > 1000000000000 then big = true else v = v * 10 + long(sc.s.bytes[j] - u8('0'))
+
+        j += 1
+
+    if j == digits_at
+        val shown = sc.s.slice(start, if start + usize(len) < sc.s.len then start + usize(len) else sc.s.len)
+
+        return Err(dt_format_error(s"invalid value \"$shown\" for \"$key\""))
+
+    if !whole && j - start < usize(len)
+        return Err(dt_format_error(s"invalid value \"${sc.s.slice(start, start + usize(len))}\" for \"$key\""))
+
+    if big || v > 2147483647 || (neg && v > 2147483648)
+        return Err(dt_err("datetime_field_overflow", s"value for \"$key\" in source string is out of range"))
+
+    sc.i = j
+
+    Ok((if neg then -v else v, int(j - start)))
+
+// `from_char_set_int`: a field set twice must be set alike.
+private dt_set(dest: *long, v: long, key: string) -> Result[unit, JsonPathError]
+    if *dest != 0 && *dest != v
+        return Err(dt_format_error(s"conflicting values for \"$key\" field in formatting string"))
+
+    *dest = v
+    Ok(())
+
+// The index of the name in `names` that the input starts with, ignoring case, and its length.
+private dt_name(sc: *DtScan, names: []const string, key: string) -> Result[long, JsonPathError]
+    val rest = sc.rest().to_lower()
+
+    for i in 0..<names.len
+        if rest.starts_with(names[i].to_lower())
+            sc.i += names[i].len
+            return Ok(long(i))
+
+    Err(dt_format_error(s"invalid value \"${sc.rest()}\" for \"$key\""))
+
+private dt_month_names() -> []const string =
+    ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+
+private dt_month_abbrevs() -> []const string = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+private dt_day_names() -> []const string = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+
+private dt_day_abbrevs() -> []const string = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+
+/** The fixed-offset abbreviations of PostgreSQL's `Default` set that `TZ` reads, with their offsets
+ * in seconds east of UTC.
+ */
+private dt_abbrevs() -> []const (string, long) =
+    [("ACDT", 37800), ("ACST", 34200), ("ADT", -10800), ("AEDT", 39600), ("AEST", 36000), ("AKDT", -28800), ("AKST", -32400),
+     ("AST", -14400), ("AWST", 28800), ("BST", 3600), ("CDT", -18000), ("CEST", 7200), ("CET", 3600), ("CST", -21600),
+     ("EDT", -14400), ("EEST", 10800), ("EET", 7200), ("EST", -18000), ("GMT", 0), ("HKT", 28800), ("HST", -36000),
+     ("IST", 7200), ("JST", 32400), ("KST", 32400), ("MDT", -21600), ("MEST", 7200), ("MET", 3600), ("MST", -25200),
+     ("NDT", -9000), ("NST", -12600), ("NZDT", 46800), ("NZST", 43200), ("PDT", -25200), ("PST", -28800), ("UCT", 0),
+     ("UT", 0), ("UTC", 0), ("WEST", 3600), ("WET", 0), ("Z", 0), ("ZULU", 0)]
+
+// `DecodeTimezoneAbbrevPrefix`: the longest abbreviation the input starts with, ignoring case.
+private dt_abbrev(sc: *DtScan) -> Option[long]
+    val rest = sc.rest().to_upper()
+    var best: usize = 0
+    var off: long = 0
+
+    for a in dt_abbrevs()
+        if a.0.len > best && rest.starts_with(a.0)
+            best = a.0.len
+            off = a.1
+
+    if best == 0 then return None
+
+    sc.i += best
+
+    Some(off)
+
+// `TZH`, or `OF` and the numeric form of `TZ`: a sign (a space counts as `+`), hours, and for `OF`
+// and `TZ` an optional `:` and minutes.
+private dt_offset(sc: *DtScan, f: *DtFields, key: string, whole: bool, minutes: bool) -> Result[unit, JsonPathError]
+    if sc.i < sc.s.len && (sc.s.bytes[sc.i] == u8('+') || sc.s.bytes[sc.i] == u8('-') || sc.s.bytes[sc.i] == u8(' '))
+        f.tzsign = if sc.s.bytes[sc.i] == u8('-') then -1 else 1
+        sc.i += 1
+    else
+        f.tzsign = 1
+
+    f.tzh = dt_int(sc, key, 2, whole)?.0
+
+    if minutes && sc.i < sc.s.len && sc.s.bytes[sc.i] == u8(':')
+        sc.i += 1
+        f.tzm = dt_int(sc, key, 2, whole)?.0
+
+    Ok(())
+
+// One field of the template read from the input.
+private dt_action(sc: *DtScan, f: *DtFields, nodes: Buf[DtNode], i: usize) -> Result[unit, JsonPathError]
+    val n = nodes[i]
+    val k = n.key
+    val whole = n.fm || dt_next_is_separator(nodes, i)
+    val len = dt_key_len(k)
+
+    k match
+        "FX" -> ()
+        "Y,YYY" ->
+            val hi = dt_int(sc, k, 1, true)?.0
+
+            if sc.i >= sc.s.len || sc.s.bytes[sc.i] != u8(',')
+                return Err(dt_format_error(s"invalid input string for \"Y,YYY\""))
+
+            sc.i += 1
+
+            val lo = dt_int(sc, k, 3, false)?.0
+
+            dt_set(&f.year, hi * 1000 + lo, k)?
+        "YYYY" | "RRRR" | "YYY" | "YY" | "Y" | "RR" ->
+            val (v, used) = dt_int(sc, k, len, whole)?
+            val partial = k != "YYYY" && k != "RRRR" && used < 4
+
+            dt_set(&f.year, if partial then dt_partial_year(v) else v, k)?
+        "MM" -> dt_set(&f.mm, dt_int(sc, k, len, whole)?.0, k)?
+        "MONTH" -> dt_set(&f.mm, dt_name(sc, dt_month_names(), k)? + 1, k)?
+        "MON" -> dt_set(&f.mm, dt_name(sc, dt_month_abbrevs(), k)? + 1, k)?
+        "DAY" -> dt_name(sc, dt_day_names(), k)?
+        "DY" -> dt_name(sc, dt_day_abbrevs(), k)?
+        "DD" -> dt_set(&f.dd, dt_int(sc, k, len, whole)?.0, k)?
+        "DDD" -> dt_set(&f.ddd, dt_int(sc, k, len, whole)?.0, k)?
+        "J" -> dt_set(&f.j, dt_int(sc, k, len, true)?.0, k)?
+        "HH" | "HH12" ->
+            dt_set(&f.hh, dt_int(sc, k, len, whole)?.0, k)?
+            f.clock12 = true
+        "HH24" -> dt_set(&f.hh, dt_int(sc, k, len, whole)?.0, k)?
+        "AM" | "PM" | "A.M." | "P.M." ->
+            val names: []const string = if k.len == 2 then ["am", "pm"] else ["a.m.", "p.m."]
+            val which = dt_name(sc, names, k)?
+
+            f.clock12 = true
+            if which == 1 then f.pm = true else f.am = true
+        "AD" | "BC" | "A.D." | "B.C." ->
+            val names: []const string = if k.len == 2 then ["ad", "bc"] else ["a.d.", "b.c."]
+
+            if dt_name(sc, names, k)? == 1 then f.bc = true
+        "MI" -> dt_set(&f.mi, dt_int(sc, k, len, whole)?.0, k)?
+        "SS" -> dt_set(&f.ss, dt_int(sc, k, len, whole)?.0, k)?
+        "SSSS" | "SSSSS" ->
+            dt_set(&f.ssss, dt_int(sc, k, len, whole)?.0, k)?
+            f.has_ssss = true
+        "MS" ->
+            val (v, used) = dt_int(sc, k, len, whole)?
+
+            dt_set(&f.ms, v * (if used == 1 then 100 elif used == 2 then 10 else 1), k)?
+        "TZH" -> dt_offset(sc, f, k, whole, false)?
+        "TZM" ->
+            f.tzm = dt_int(sc, k, len, whole)?.0
+            if f.tzsign == 0 then f.tzsign = 1
+        "TZ" ->
+            dt_abbrev(sc) match
+                Some(off) -> f.gmtoff = Some(off)
+                None ->
+                    if sc.i < sc.s.len && ((sc.s.bytes[sc.i] | 0x20) >= u8('a') && (sc.s.bytes[sc.i] | 0x20) <= u8('z'))
+                        return Err(dt_format_error(s"invalid value \"${sc.rest()}\" for \"$k\""))
+
+                    dt_offset(sc, f, k, whole, true)?
+        "OF" -> dt_offset(sc, f, k, whole, true)?
+        _ ->
+            val (v, used) = dt_int(sc, k, len, whole)?
+            var scaled = v
+
+            for _ in used..<6 do scaled *= 10
+
+            dt_set(&f.us, scaled, k)?
+
+    Ok(())
+
+private dt_dated(k: string) -> bool = k match
+    "Y,YYY" | "YYYY" | "RRRR" | "YYY" | "YY" | "Y" | "RR" | "MM" | "MONTH" | "MON" | "DAY" | "DY" | "DD" | "DDD" | "J" -> true
+    "AD" | "BC" | "A.D." | "B.C." -> true
+    _ -> false
+
+private dt_zoned(k: string) -> bool = k == "TZH" || k == "TZM" || k == "TZ" || k == "OF"
+
+private dt_timed(k: string) -> bool = !dt_dated(k) && !dt_zoned(k) && k != "FX"
+
+// `adjust_partial_year_to_2020`.
+private dt_partial_year(y: long) -> long =
+    if y < 70 then y + 2000 elif y < 100 then y + 1900 elif y < 520 then y + 2000 elif y < 1000 then y + 1000 else y
+
+// `do_to_timestamp` in standard mode: the whole input read by the template, then the kind its
+// fields make.
+private dt_parse(text: string, nodes: Buf[DtNode]) -> Result[JsonPathDatetime, JsonPathError]
+    var f = DtFields(0, false, 0, 0, 0, 0, 0, false, false, false, 0, 0, 0, false, 0, 0, 0, 0, 0, None)
+    var sc = DtScan(text, 0)
+    var i: usize = 0
+
+    while i < nodes.len() && sc.i < text.len
+        val n = nodes[i]
+
+        n.kind match
+            NkAction -> dt_action(&sc, &f, nodes, i)?
+            NkSeparator ->
+                if text.bytes[sc.i] != n.ch then return Err(dt_format_error(s"unmatched format separator \"${dt_byte(n.ch)}\""))
+
+                sc.i += 1
+            NkLiteral ->
+                if text.bytes[sc.i] != n.ch then return Err(dt_format_error(s"unmatched format character \"${dt_byte(n.ch)}\""))
+
+                sc.i += 1
+
+        i += 1
+
+    while i < nodes.len() && nodes[i].kind == NkAction && nodes[i].key == "FX" do i += 1
+
+    if i < nodes.len() then return Err(dt_format_error("input string is too short for datetime format"))
+
+    sc.skip_spaces()
+
+    if sc.i < text.len then return Err(dt_format_error("trailing characters remain in input string after datetime format"))
+
+    var dated = false
+    var timed = false
+    var zoned = false
+
+    for n in nodes
+        if n.kind == NkAction
+            if dt_dated(n.key) then dated = true
+            elif dt_zoned(n.key) then zoned = true
+            elif dt_timed(n.key) then timed = true
+
+    if zoned && !timed then return Err(dt_format_error("datetime format is zoned but not timed"))
+    if !dated && !timed then return Err(dt_format_error("datetime format is not dated and not timed"))
+
+    // The time of day.
+    var hour = f.hh
+
+    if f.clock12
+        if hour < 1 || hour > 12
+            return Err(dt_format_error(s"hour \"$hour\" is invalid for the 12-hour clock"))
+
+        if f.pm && hour < 12 then hour += 12
+        elif f.am && hour == 12 then hour = 0
+
+    var minute = f.mi
+    var second = f.ss
+
+    if f.has_ssss
+        hour = f.ssss / 3600
+        minute = f.ssss / 60 % 60
+        second = f.ssss % 60
+
+    val fsec = f.ms * 1000 + f.us
+
+    if hour < 0 || hour >= 24 || minute < 0 || minute >= 60 || second < 0 || second >= 60 || fsec < 0 || fsec >= DtSec
+        return Err(dt_overflow(text))
+
+    val tod = ((hour * 60 + minute) * 60 + second) * DtSec + fsec
+
+    // The zone.
+    var zone: long = 0
+
+    f.gmtoff match
+        Some(off) -> zone = off
+        None ->
+            if f.tzsign != 0
+                val neg = f.tzsign < 0 || f.tzh < 0
+                val h = if f.tzh < 0 then -f.tzh else f.tzh
+
+                if f.tzm < 0 || f.tzm >= 60 then return Err(dt_tz_range(text))
+
+                zone = h * 3600 + f.tzm * 60
+                if neg then zone = -zone
+
+    if zone > DtZoneLimit || zone < -DtZoneLimit then return Err(dt_tz_range(text))
+
+    // The date.
+    var days: long = 0
+
+    if dated
+        var year = f.year
+
+        if f.bc
+            if year <= 0 then return Err(dt_format_error(s"inconsistent use of year ${dt_pad(year, 4)} and \"BC\""))
+
+            year = -(year - 1)
+
+        if f.j != 0
+            days = f.j - 2451545
+        else
+            var month = f.mm
+            var day = f.dd
+
+            if f.ddd != 0 && month == 0 && day == 0
+                val last: long = if dt_leap(year) then 366 else 365
+
+                if f.ddd < 1 || f.ddd > last then return Err(dt_overflow(text))
+
+                days = dt_days(year, 1, 1) + f.ddd - 1
+            else
+                if month == 0 then month = 1
+                if day == 0 then day = 1
+
+                if month < 1 || month > 12 || day < 1 || day > dt_month_days(year, month) then return Err(dt_overflow(text))
+                if year < -4713 || year > 5874897 then return Err(dt_err("datetime_field_overflow", s"date out of range: \"$text\""))
+
+                days = dt_days(year, month, day)
+
+        if days < DtDateMin || days >= DtDateEnd then return Err(dt_err("datetime_field_overflow", s"date out of range: \"$text\""))
+
+    if dated && timed
+        if days < dt_fdiv(DtStampMin, DtDay) || days >= DtStampEnd / DtDay then return Err(dt_stamp_range())
+
+        val local = days * DtDay + tod
+
+        if zoned
+            val utc = local - zone * DtSec
+
+            if utc < DtStampMin || utc >= DtStampEnd then return Err(dt_stamp_range())
+
+            return Ok(JsonPathDatetime(DkTimestampTz, utc, zone))
+
+        return Ok(JsonPathDatetime(DkTimestamp, local, 0))
+
+    if dated then return Ok(JsonPathDatetime(DkDate, days, 0))
+    if zoned then return Ok(JsonPathDatetime(DkTimeTz, tod, zone))
+
+    Ok(JsonPathDatetime(DkTime, tod, 0))
+
+private dt_byte(c: u8) -> string
+    var sb = str_builder()
+
+    sb.push_char(char(c))
+    sb.finish()
+
+private dt_tz_range(text: string) -> JsonPathError =
+    dt_err("invalid_time_zone_displacement_value", s"time zone displacement out of range: \"$text\"")
+
+private dt_stamp_range() -> JsonPathError = dt_err("datetime_field_overflow", "timestamp out of range")
+
+// The formats `executeDateTimeMethod` tries, in its order, when there is no template.
+private dt_default_formats() -> []const string =
+    ["yyyy-mm-dd", "HH24:MI:SS.USTZ", "HH24:MI:SSTZ", "HH24:MI:SS.US", "HH24:MI:SS", "yyyy-mm-dd HH24:MI:SS.USTZ",
+     "yyyy-mm-dd HH24:MI:SSTZ", "yyyy-mm-dd\"T\"HH24:MI:SS.USTZ", "yyyy-mm-dd\"T\"HH24:MI:SSTZ", "yyyy-mm-dd HH24:MI:SS.US",
+     "yyyy-mm-dd HH24:MI:SS", "yyyy-mm-dd\"T\"HH24:MI:SS.US", "yyyy-mm-dd\"T\"HH24:MI:SS"]
+
+private dt_parse_default(text: string, target: Option[JsonPathDatetimeKind]) -> Result[JsonPathDatetime, JsonPathError]
+    for fmt in dt_default_formats()
+        dt_parse(text, dt_compile(fmt).unwrap()) match
+            Ok(d) -> return Ok(d)
+            Err(_) -> ()
+
+    val name = target match
+        Some(k) -> json_path_datetime_method_name(k)
+        None -> "datetime"
+
+    Err(dt_err("invalid_argument_for_sql_json_datetime_function", s"$name format is not recognized: \"$text\""))
+
+// ---- conversions
+
+private dt_not_recognized(k: JsonPathDatetimeKind, text: string) -> JsonPathError =
+    dt_err("invalid_argument_for_sql_json_datetime_function", s"${json_path_datetime_method_name(k)} format is not recognized: \"$text\"")
+
+private dt_cast_name(k: JsonPathDatetimeKind) -> string = k match
+    DkDate -> "date"
+    DkTime -> "time"
+    DkTimeTz -> "timetz"
+    DkTimestamp -> "timestamp"
+    DkTimestampTz -> "timestamptz"
+
+// A timestamptz as local time in `zone`.
+private dt_local(zone: &JsonPathTimeZone, utc: long) -> long = utc + zone.utc_offset(utc) * DtSec
+
+// A local timestamp as a timestamptz in `zone`, printed with the offset in force.
+private dt_from_local(zone: &JsonPathTimeZone, local: long) -> Result[JsonPathDatetime, JsonPathError]
+    val off = zone.local_offset(local)
+    val utc = local - off * DtSec
+
+    if utc < DtStampMin || utc >= DtStampEnd then return Err(dt_stamp_range())
+
+    Ok(JsonPathDatetime(DkTimestampTz, utc, off))
+
+// PostgreSQL's casts from what was read to the kind the method asks for.
+private dt_cast(zone: &JsonPathTimeZone, d: JsonPathDatetime, text: string, target: Option[JsonPathDatetimeKind], use_tz: bool) -> Result[JsonPathDatetime, JsonPathError]
+    if target.is_none() then return Ok(d)
+
+    val t = target.unwrap()
+
+    if t == d.kind then return Ok(d)
+
+    val needs = !use_tz
+
+    t match
+        DkDate -> d.kind match
+            DkTimestamp -> Ok(JsonPathDatetime(DkDate, dt_fdiv(d.value, DtDay), 0))
+            DkTimestampTz ->
+                if needs then return Err(dt_needs_tz(dt_cast_name(d.kind), dt_cast_name(t)))
+
+                Ok(JsonPathDatetime(DkDate, dt_fdiv(dt_local(zone, d.value), DtDay), 0))
+            _ -> Err(dt_not_recognized(t, text))
+        DkTime -> d.kind match
+            DkTimeTz ->
+                if needs then return Err(dt_needs_tz(dt_cast_name(d.kind), dt_cast_name(t)))
+
+                Ok(JsonPathDatetime(DkTime, d.value, 0))
+            DkTimestamp -> Ok(JsonPathDatetime(DkTime, dt_fmod(d.value, DtDay), 0))
+            DkTimestampTz ->
+                if needs then return Err(dt_needs_tz(dt_cast_name(d.kind), dt_cast_name(t)))
+
+                Ok(JsonPathDatetime(DkTime, dt_fmod(dt_local(zone, d.value), DtDay), 0))
+            _ -> Err(dt_not_recognized(t, text))
+        DkTimeTz -> d.kind match
+            DkTime ->
+                if needs then return Err(dt_needs_tz(dt_cast_name(d.kind), dt_cast_name(t)))
+
+                Ok(JsonPathDatetime(DkTimeTz, d.value, zone.local_offset(d.value)))
+            DkTimestampTz ->
+                val off = zone.utc_offset(d.value)
+
+                Ok(JsonPathDatetime(DkTimeTz, dt_fmod(d.value + off * DtSec, DtDay), off))
+            _ -> Err(dt_not_recognized(t, text))
+        DkTimestamp -> d.kind match
+            DkDate -> Ok(JsonPathDatetime(DkTimestamp, d.value * DtDay, 0))
+            DkTimestampTz ->
+                if needs then return Err(dt_needs_tz(dt_cast_name(d.kind), dt_cast_name(t)))
+
+                Ok(JsonPathDatetime(DkTimestamp, dt_local(zone, d.value), 0))
+            _ -> Err(dt_not_recognized(t, text))
+        DkTimestampTz -> d.kind match
+            DkDate | DkTimestamp ->
+                if needs then return Err(dt_needs_tz(dt_cast_name(d.kind), dt_cast_name(t)))
+
+                val local = if d.kind == DkDate then d.value * DtDay else d.value
+
+                if d.kind == DkDate && (d.value < dt_fdiv(DtStampMin, DtDay) || d.value >= DtStampEnd / DtDay) then return Err(dt_stamp_range())
+
+                dt_from_local(zone, local)
+            _ -> Err(dt_not_recognized(t, text))
+
+// `AdjustTimeForTypmod` and `AdjustTimestampForTypmod`: the fraction rounded to `p` digits, halves
+// away from zero. A time may round up to 24:00:00, as in PostgreSQL.
+private dt_round(d: JsonPathDatetime, p: int) -> Result[JsonPathDatetime, JsonPathError]
+    if d.kind == DkDate then return Ok(d)
+
+    var scale: long = 1
+
+    for _ in p..<6 do scale *= 10
+
+    val half = scale / 2
+    val v = if d.value >= 0 then (d.value + half) / scale * scale else -((-d.value + half) / scale * scale)
+
+    if (d.kind == DkTimestamp || d.kind == DkTimestampTz) && (v < DtStampMin || v >= DtStampEnd) then return Err(dt_stamp_range())
+
+    Ok(JsonPathDatetime(d.kind, v, d.zone))
+
+// ---- text
+
+private dt_pad(n: long, w: int) -> string
+    val neg = n < 0
+    var t = s"${if neg then -n else n}"
+
+    while t.len < usize(w) do t = "0" + t
+
+    if neg then "-" + t else t
+
+private dt_date_text(days: long) -> (string, bool)
+    val (y, m, d) = dt_civil(days)
+    val bc = y <= 0
+
+    (s"${dt_pad(if bc then 1 - y else y, 4)}-${dt_pad(m, 2)}-${dt_pad(d, 2)}", bc)
+
+private dt_time_text(tod: long) -> string
+    val secs = tod / DtSec
+    val frac = tod % DtSec
+    var t = s"${dt_pad(secs / 3600, 2)}:${dt_pad(secs / 60 % 60, 2)}:${dt_pad(secs % 60, 2)}"
+
+    if frac != 0
+        var f = dt_pad(frac, 6)
+
+        while f.ends_with("0") do f = f.slice(0, f.len - 1)
+
+        t = t + "." + f
+
+    t
+
+private dt_zone_text(zone: long) -> string
+    val a = if zone < 0 then -zone else zone
+    val sign = if zone < 0 then "-" else "+"
+    var t = s"$sign${dt_pad(a / 3600, 2)}:${dt_pad(a / 60 % 60, 2)}"
+
+    if a % 60 != 0 then t = t + s":${dt_pad(a % 60, 2)}"
+
+    t
+
+// `JsonEncodeDateTime`: ISO 8601 with a `T`, the zone as `+hh:mm`, and ` BC` after a year before 1.
+private dt_format(d: JsonPathDatetime) -> string = d.kind match
+    DkDate ->
+        val (t, bc) = dt_date_text(d.value)
+
+        if bc then t + " BC" else t
+    DkTime -> dt_time_text(d.value)
+    DkTimeTz -> dt_time_text(d.value) + dt_zone_text(d.zone)
+    DkTimestamp -> dt_stamp_text(d.value, "")
+    DkTimestampTz -> dt_stamp_text(d.value + d.zone * DtSec, dt_zone_text(d.zone))
+
+private dt_stamp_text(local: long, zone: string) -> string
+    val (t, bc) = dt_date_text(dt_fdiv(local, DtDay))
+    val whole = s"${t}T${dt_time_text(dt_fmod(local, DtDay))}$zone"
+
+    if bc then whole + " BC" else whole
+
+// ---- comparison
+
+private dt_sign(a: long, b: long) -> int = if a < b then -1 elif a > b then 1 else 0
+
+// A date against a timestamp, by day and then time of day, so that a date beyond the timestamp range
+// still compares.
+private dt_cmp_date_stamp(days: long, stamp: long) -> int
+    val sd = dt_fdiv(stamp, DtDay)
+
+    if days != sd then return dt_sign(days, sd)
+
+    if dt_fmod(stamp, DtDay) > 0 then -1 else 0
+
+// A time with zone against another: by the instant, then by the zone.
+private dt_cmp_timetz(t1: long, z1: long, t2: long, z2: long) -> int
+    val c = dt_sign(t1 - z1 * DtSec, t2 - z2 * DtSec)
+
+    if c != 0 then c else dt_sign(z2, z1)
+
+// A date or local timestamp, as microseconds of local time, against a timestamptz.
+private dt_cmp_local_utc(zone: &JsonPathTimeZone, local: long, utc: long) -> int =
+    dt_sign(local - zone.local_offset(local) * DtSec, utc)
+
+// `compareDatetime`.
+private dt_compare(zone: &JsonPathTimeZone, a: JsonPathDatetime, b: JsonPathDatetime, use_tz: bool) -> Result[Option[int], JsonPathError]
+    val x = a.value
+    val y = b.value
+
+    a.kind match
+        DkDate -> b.kind match
+            DkDate -> Ok(Some(dt_sign(x, y)))
+            DkTimestamp -> Ok(Some(dt_cmp_date_stamp(x, y)))
+            DkTimestampTz ->
+                if !use_tz then return Err(dt_needs_tz("date", "timestamptz"))
+                if x < dt_fdiv(DtStampMin, DtDay) then return Ok(Some(-1))
+                if x >= DtStampEnd / DtDay then return Ok(Some(1))
+
+                Ok(Some(dt_cmp_local_utc(zone, x * DtDay, y)))
+            _ -> Ok(None)
+        DkTime -> b.kind match
+            DkTime -> Ok(Some(dt_sign(x, y)))
+            DkTimeTz ->
+                if !use_tz then return Err(dt_needs_tz("time", "timetz"))
+
+                Ok(Some(dt_cmp_timetz(x, zone.local_offset(x), y, b.zone)))
+            _ -> Ok(None)
+        DkTimeTz -> b.kind match
+            DkTime ->
+                if !use_tz then return Err(dt_needs_tz("time", "timetz"))
+
+                Ok(Some(dt_cmp_timetz(x, a.zone, y, zone.local_offset(y))))
+            DkTimeTz -> Ok(Some(dt_cmp_timetz(x, a.zone, y, b.zone)))
+            _ -> Ok(None)
+        DkTimestamp -> b.kind match
+            DkDate -> Ok(Some(-dt_cmp_date_stamp(y, x)))
+            DkTimestamp -> Ok(Some(dt_sign(x, y)))
+            DkTimestampTz ->
+                if !use_tz then return Err(dt_needs_tz("timestamp", "timestamptz"))
+
+                Ok(Some(dt_cmp_local_utc(zone, x, y)))
+            _ -> Ok(None)
+        DkTimestampTz -> b.kind match
+            DkDate ->
+                if !use_tz then return Err(dt_needs_tz("date", "timestamptz"))
+                if y < dt_fdiv(DtStampMin, DtDay) then return Ok(Some(1))
+                if y >= DtStampEnd / DtDay then return Ok(Some(-1))
+
+                Ok(Some(-dt_cmp_local_utc(zone, y * DtDay, x)))
+            DkTimestamp ->
+                if !use_tz then return Err(dt_needs_tz("timestamp", "timestamptz"))
+
+                Ok(Some(-dt_cmp_local_utc(zone, y, x)))
+            DkTimestampTz -> Ok(Some(dt_sign(x, y)))
+            _ -> Ok(None)

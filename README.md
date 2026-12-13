@@ -280,9 +280,10 @@ json_path_query(p, doc, json_path_args().with_vars(vars))   // Ok(the names), or
 | `json_path_exists(path, doc, args)` | `jsonb_path_exists`, `@?` | `Result[Option[bool], JsonPathError]`; `None` is unknown |
 | `json_path_match(path, doc, args)` | `jsonb_path_match`, `@@` | `Result[Option[bool], JsonPathError]`; `None` is unknown |
 
-`JsonPathArgs` carries `vars`, an object whose members are the `$name` variables, and `silent`; build
-one with `json_path_args()`, `.with_vars(v)` and `.with_silent(b)`. The `@?` and `@@` operators are the
-two predicate functions with `silent` set.
+`JsonPathArgs` carries `vars`, an object whose members are the `$name` variables, `silent`, the
+datetime hook and `use_tz`; build one with `json_path_args()`, `.with_vars(v)`, `.with_silent(b)`,
+`.with_datetime(hook)` and `.with_tz(b)`. The `@?` and `@@` operators are the two predicate functions
+with `silent` set; the `jsonb_path_*_tz` functions are the same with `use_tz` set.
 
 **Lax and strict are PostgreSQL's.** Lax mode unwraps an array that a member accessor, a filter or a
 method is applied to, wraps a non-array that an array accessor is applied to, and turns structural
@@ -296,7 +297,46 @@ key keeps its last value. Arithmetic is exact on `Decimal`s with `numeric`'s sca
 least sixteen significant digits); comparisons follow PostgreSQL's cross-type rules (two kinds compare
 unknown, except that `null` is unequal to everything); strings compare by code point. Every item method
 is here — `type`, `size`, `double`, `ceiling`, `floor`, `abs`, `keyvalue` (with PostgreSQL's `id`s),
-`bigint`, `boolean`, `integer`, `number`, `string`, `decimal` — except the datetime ones.
+`bigint`, `boolean`, `integer`, `number`, `string`, `decimal`, and the datetime methods below.
+
+### Datetimes
+
+`.datetime([template])`, `.date()`, `.time([p])`, `.time_tz([p])`, `.timestamp([p])` and
+`.timestamp_tz([p])` hand a string to the **datetime hook** in `JsonPathArgs`, a `JsonPathDatetimeHook`:
+
+```sysl
+trait JsonPathDatetimeHook
+    parse(self, text: string, target: Option[JsonPathDatetimeKind], template: Option[string],
+        precision: Option[int], use_tz: bool) -> Result[JsonPathDatetime, JsonPathError]
+    format(self, d: JsonPathDatetime) -> string
+    compare(self, a: JsonPathDatetime, b: JsonPathDatetime, use_tz: bool) -> Result[Option[int], JsonPathError]
+```
+
+`parse` reads the text (by the template, or by the default formats) and converts it to `target` —
+`DkDate`, `DkTime`, `DkTimeTz`, `DkTimestamp` or `DkTimestampTz`, PostgreSQL's five kinds, or `None` for
+`.datetime()`, which keeps the kind read — rounding to `precision`. The item it returns is a
+`JsonPathDatetime { kind, value, zone }`; the evaluator reads only `kind` (for `.type()`), and the rest
+is the hook's. `format` is the item's text: what `.string()` gives and what output holds, as
+PostgreSQL's jsonb output gives a datetime as a string. `compare` orders two datetimes, `None` when
+their kinds do not compare. An error from the hook is soft, except one whose reason is
+`feature_not_supported`, which ends the evaluation even when silent. A datetime is neither a string nor
+a number to the other methods, `starts with` and `like_regex`, and it compares unknown with anything but
+a datetime or `null`.
+
+The hook shipped is **`pg_datetime()`**, PostgreSQL 17's rules with the **session time zone fixed at
+UTC**; `pg_datetime_in(zone)` takes any `JsonPathTimeZone` (`utc_offset` and `local_offset`, in seconds
+east), and `FixedTimeZone(seconds)` is one. It reads, without a template, `yyyy-mm-dd`, `HH24:MI:SS`
+with optional `.US` and `TZ`, and a date and such a time joined by a space or `T`; with one, the
+`to_timestamp` fields in standard mode — `YYYY` `YYY` `YY` `Y` `Y,YYY` `RRRR` `RR` `MM` `MON` `MONTH`
+`DD` `DDD` `DAY` `DY` `J` `HH` `HH12` `HH24` `AM` `PM` `A.M.` `P.M.` `AD` `BC` `A.D.` `B.C.` `MI` `SS`
+`SSSS` `SSSSS` `MS` `US` `FF1`–`FF6` `TZH` `TZM` `TZ` `OF` `FX`, an `FM` prefix, the separators
+`-./,':;` and space, and double-quoted text. `TZ` takes a numeric offset or a fixed-offset abbreviation
+of PostgreSQL's `Default` set (`UTC`, `Z`, `EST`, `PDT`, `CET`, `JST`, ...). Offsets reach ±15:59. Its
+values are PostgreSQL's: days since 2000-01-01, microseconds since midnight or since 2000-01-01.
+Conversions follow PostgreSQL's casts; a timestamptz to a date, time or timestamp, a date or timestamp
+to a timestamptz, a time to a timetz, and comparisons between a zoned and an unzoned value need the
+session zone and are `feature_not_supported` unless `use_tz` is set. A precision above 6 is 6.
+TernDB plugs in its own hook over its own datetime types.
 
 An evaluation error is a `JsonPathError` whose `reason` is the name of PostgreSQL's error condition;
 `sqlstate()` gives its code and `is_evaluation()` tells it from a reading error:
@@ -314,20 +354,24 @@ An evaluation error is a `JsonPathError` whose `reason` is the name of PostgreSQ
 | `numeric_value_out_of_range` | 22003 | arithmetic past `numeric`'s range |
 | `undefined_object` | 42704 | a variable `vars` does not hold |
 | `invalid_parameter_value` | 22023 | `vars` not an object; `.decimal()` precision or scale out of range |
-| `feature_not_supported` | 0A000 | a datetime method |
+| `feature_not_supported` | 0A000 | a datetime conversion or comparison that needs the session time zone without `use_tz` (raised even when silent) |
+| `invalid_argument_for_sql_json_datetime_function` | 22031 | a datetime method on a non-string; a text no default format reads; a precision past `int4` |
+| `invalid_datetime_format` | 22007 | a template that does not compile, or a text it does not read |
+| `datetime_field_overflow` | 22008 | a field out of range (month 13, February 30, 24:00), a date or timestamp out of range |
+| `invalid_time_zone_displacement_value` | 22009 | an offset beyond ±15:59 |
 
 A reading error's `sqlstate()` is `42601`, or `2201B` for a pattern that does not compile.
 
 The evaluator's tests run PostgreSQL 17's `jsonb_jsonpath` regression output, vendored beside
-`jsonpath.out`: all 526 single-call cases that do not use a datetime method give PostgreSQL's rows or
-its error message word for word, and the three table cases (`&&` and `||` over three values, and
-string comparison over 144 pairs) give every row. The 289 datetime cases are skipped. 3,000 seeded
-random lax paths are checked against a small reference evaluator.
+`jsonpath.out`: all 804 single-call and multi-line cases (278 of them datetime ones, run with the
+regression's session zones — `PST8PDT`, `+00`, `+10`, `UTC-10` — through `pg_datetime_in`) give
+PostgreSQL's rows or its error message word for word, 9 paths PostgreSQL refuses are refused, and the
+three table cases (`&&` and `||` over three values, and string comparison over 144 pairs) give every
+row. Two queries are not run: a `to_char` call and a `count(*)` over `generate_series`, which test
+PostgreSQL's template cache through SQL functions outside the path language. 3,000 seeded random lax
+paths are checked against a small reference evaluator.
 
 ## What is deliberately not here
-
-**No datetime methods, yet.** `.datetime()`, `.date()`, `.time()`, `.time_tz()`, `.timestamp()` and
-`.timestamp_tz()` are read and printed, and running one is `feature_not_supported`.
 
 **No streaming reader.** The whole input has to be one value and trailing text is refused, which is
 what makes this a reader for documents rather than for a stream of them.

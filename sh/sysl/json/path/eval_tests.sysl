@@ -73,6 +73,7 @@ private struct PgCall
     lits: Buf[string]
     vars: Option[string]
     silent: Option[bool]
+    tz: bool
 
 private struct PgScan
     s: string
@@ -147,12 +148,15 @@ private pg_call(line: string) -> Option[PgCall]
 
         lits.push(sc.literal()?)
 
-        return if sc.ends() then Some(PgCall(op, lits, None, None)) else None
+        return if sc.ends() then Some(PgCall(op, lits, None, None, false)) else None
 
     var name = sc.word()
 
     if !name.starts_with("jsonb_path_") || !sc.eat("(") then return None
-    if name.ends_with("_tz") then name = name.slice(0, name.len - 3)
+
+    val tz = name.ends_with("_tz")
+
+    if tz then name = name.slice(0, name.len - 3)
 
     var vars: Option[string] = None
     var silent: Option[bool] = None
@@ -162,6 +166,7 @@ private pg_call(line: string) -> Option[PgCall]
 
         if sc.i < sc.s.len && sc.s.bytes[sc.i] == u8('\'')
             lits.push(sc.literal()?)
+            sc.eat("::jsonpath")
         else
             val key = sc.word()
 
@@ -179,13 +184,83 @@ private pg_call(line: string) -> Option[PgCall]
 
     if lits.len() == 3 then vars = Some(lits[2])
 
-    if sc.ends() then Some(PgCall(name.slice(11, name.len), lits, vars, silent)) else None
+    if sc.ends() then Some(PgCall(name.slice(11, name.len), lits, vars, silent, tz)) else None
 
 private ev_is_datetime(p: string) -> bool =
     p.contains("datetime(") || p.contains(".date(") || p.contains(".time(") || p.contains(".time_tz(") || p.contains(".timestamp(") || p.contains(".timestamp_tz(")
 
+/** The regression run's default session time zone, `PST8PDT`: Pacific time with the United States'
+ * daylight-saving rules (from 2007, and the 1987 rules before).
+ */
+private struct Pst8Pdt
+end Pst8Pdt
+
+private const UsDay: long = 86400000000
+private const UsSec: long = 1000000
+
+private ref_leap(y: long) -> bool = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
+
+// Days since 2000-01-01 of a date from year 1 on, counted the long way: a reference for the tests.
+private ref_days(y: long, m: long, d: long) -> long
+    val before = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334]
+    val p = y - 1
+    val leaps = p / 4 - p / 100 + p / 400 - (1999 / 4 - 1999 / 100 + 1999 / 400)
+
+    365 * (y - 2000) + leaps + long(before[usize(m - 1)]) + (if m > 2 && ref_leap(y) then 1 else 0) + d - 1
+
+private ref_year(days: long) -> long
+    var y = 2000 + days / 366
+
+    while ref_days(y, 1, 1) > days do y -= 1
+    while ref_days(y + 1, 1, 1) <= days do y += 1
+
+    y
+
+private ref_floor_day(t: long) -> long = if t >= 0 then t / UsDay else -((-t + UsDay - 1) / UsDay)
+
+private pst_sunday_on_or_before(days: long) -> long = days - ((days % 7 + 7 + 6) % 7)
+
+// The local standard-time bounds of daylight time in year `y`: its start at 02:00 and its end at 01:00.
+private pst_window(y: long) -> (long, long)
+    val start_day = if y >= 2007 then pst_sunday_on_or_before(ref_days(y, 3, 14)) else pst_sunday_on_or_before(ref_days(y, 4, 7))
+    val end_day = if y >= 2007 then pst_sunday_on_or_before(ref_days(y, 11, 7)) else pst_sunday_on_or_before(ref_days(y, 10, 31))
+
+    (start_day * UsDay + 2 * 3600 * UsSec, end_day * UsDay + 3600 * UsSec)
+
+private pst_daylight(standard: long) -> bool
+    val (from, to) = pst_window(ref_year(ref_floor_day(standard)))
+
+    standard >= from && standard < to
+
+impl JsonPathTimeZone for Pst8Pdt
+    utc_offset(self, utc: long) -> long = if pst_daylight(utc - 28800 * UsSec) then -25200 else -28800
+
+    local_offset(self, local: long) -> long = if pst_daylight(local) then -25200 else -28800
+
+/** The zone a `set time zone` names: `default` (`None`, PST8PDT), an ISO offset such as `+10`, or
+ * a POSIX `UTC-10`, whose sign is the other way round.
+ */
+private pg_zone(spec: string) -> Option[long]
+    if spec == "default" || spec == "PST8PDT" then return None
+    if spec == "UTC" then return Some(0)
+
+    val posix = spec.starts_with("UTC")
+    val t = if posix then spec.slice(3, spec.len) else spec
+    val neg = t.starts_with("-")
+    var hours: long = 0
+
+    for b in t.slice(1, t.len).bytes do hours = hours * 10 + long(b - u8('0'))
+
+    val east = if neg then -hours * 3600 else hours * 3600
+
+    Some(if posix then -east else east)
+
+private pg_hook(zone: Option[long]) -> PgDatetime = zone match
+    Some(z) -> pg_datetime_in(FixedTimeZone(z))
+    None -> pg_datetime_in(Pst8Pdt())
+
 /** What the call answers, as `psql` prints it: one string a row, or `ERROR: message`. */
-private pg_run(c: PgCall) -> Buf[string]
+private pg_run(c: PgCall, zone: Option[long]) -> Buf[string]
     val rows = buf[string]()
     val path = parse_json_path(c.lits[1]) match
         Ok(p) -> p
@@ -197,7 +272,7 @@ private pg_run(c: PgCall) -> Buf[string]
     val vars = c.vars match
         Some(v) -> doc(v)
         None -> json_path_args().vars
-    val a = JsonPathArgs(vars, silent)
+    val a = json_path_args().with_vars(vars).with_silent(silent).with_tz(c.tz).with_datetime(pg_hook(zone))
     val d = doc(c.lits[0])
 
     if c.fn == "@?" || c.fn == "exists" || c.fn == "@@" || c.fn == "match"
@@ -224,12 +299,16 @@ private pg_run(c: PgCall) -> Buf[string]
 /** What `psql` printed after the `select` at `i`. */
 private pg_expected(lines: Buf[string], i: usize) -> Buf[string]
     val rows = buf[string]()
+    var at = i + 1
 
-    if lines[i + 1].starts_with("ERROR:")
-        rows.push(s"ERROR: ${lines[i + 1].slice(8, lines[i + 1].len)}")
+    // A warning (a precision above 6 reduced) goes before the result.
+    while lines[at].starts_with("WARNING:") do at += 1
+
+    if lines[at].starts_with("ERROR:")
+        rows.push(s"ERROR: ${lines[at].slice(8, lines[at].len)}")
         return rows
 
-    var j = i + 3
+    var j = at + 2
 
     while !(lines[j].starts_with("(") && lines[j].contains(" row"))
         rows.push(lines[j].trim())
@@ -249,49 +328,50 @@ private same_rows(a: Buf[string], b: Buf[string]) -> bool
 postgresql_17_jsonb_jsonpath_regression_cases_evaluate_as_postgresql_does()
     val lines = ev_lines()
     var matched = 0
-    var path_refused = 0
     var datetime = 0
+    var path_refused = 0
+    var outside_paths = 0
     var multi_line = 0
     var not_a_call = 0
     var failed = 0
+    var zone: Option[long] = None
+    var saved_zone: Option[long] = None
 
     for i in 0..<lines.len()
         val line = lines[i]
 
+        if line == "begin;" then saved_zone = zone
+        if line == "rollback;" then zone = saved_zone
+        if line.starts_with("set time zone ") then zone = pg_zone(line.slice(14, line.len - 1).replace_all("'", ""))
+        if line.starts_with("set local timezone = ") then zone = pg_zone(line.slice(21, line.len - 1).replace_all("'", ""))
+
         if !line.starts_with("select") && !line.starts_with("SELECT") then continue
 
-        val trimmed = line.trim()
+        // A statement over several lines is read as one.
+        var last = i
+        var stmt = line
 
-        if !trimmed.ends_with(";") && !line.contains("; --")
-            var j = i
-            var dt = false
+        if !line.trim().ends_with(";") && !line.contains("; --")
+            while !lines[last].trim().ends_with(";")
+                last += 1
+                stmt = stmt + " " + lines[last].trim()
 
-            loop
-                if lines[j].contains("datetime") || ev_is_datetime(lines[j]) then dt = true
-                if lines[j].trim().ends_with(";") then break
-
-                j += 1
-
-            if dt then datetime += 1 else multi_line += 1
-
-            continue
-
-        val call = pg_call(line)
+        val call = pg_call(stmt)
 
         if call.is_none()
-            // `to_char` checks the datetime template cache; the other is a datetime cast to `jsonpath`.
-            if line.contains("datetime") || line.contains("to_char(") then datetime += 1 else not_a_call += 1
+            // `to_char` and the `count(*)` over `generate_series` exercise PostgreSQL's template cache
+            // through SQL functions, outside the path language.
+            if stmt.contains("to_char(") || stmt.contains("count(*)") then outside_paths += 1
+            elif last > i then multi_line += 1
+            else not_a_call += 1
 
             continue
 
         val c = call.unwrap()
+        val want = pg_expected(lines, last)
+        val got = pg_run(c, zone)
 
-        if ev_is_datetime(c.lits[1])
-            datetime += 1
-            continue
-
-        val want = pg_expected(lines, i)
-        val got = pg_run(c)
+        if ev_is_datetime(c.lits[1]) then datetime += 1
 
         if got.len() == 1 && got[0].starts_with("ERROR: path: ")
             assert(want.len() == 1 && want[0].starts_with("ERROR:"), s"line ${i + 1}: the path is refused and PostgreSQL runs it")
@@ -301,17 +381,22 @@ postgresql_17_jsonb_jsonpath_regression_cases_evaluate_as_postgresql_does()
         else
             failed += 1
 
-            if failed <= 40 then println(s"line ${i + 1}: ${line}\n  want: ${want.join(" | ")}\n  got:  ${got.join(" | ")}")
+            if failed <= 40 then println(s"line ${i + 1}: ${stmt}\n  want: ${want.join(" | ")}\n  got:  ${got.join(" | ")}")
 
-    println(s"matched $matched, path refused $path_refused, datetime $datetime, multi-line $multi_line, not a call $not_a_call, failed $failed")
+    println(s"matched $matched, datetime $datetime, path refused $path_refused, outside paths $outside_paths, multi-line $multi_line, not a call $not_a_call, failed $failed")
     assert_eq(failed, 0)
-    assert_eq(matched, 526)
-    assert_eq(path_refused, 0)
+    // 526 cases without a datetime method and 278 with one.
+    assert_eq(matched, 804)
+    // Every datetime case, matched or refused: the 289 of the file less the two below.
+    assert_eq(datetime, 287)
+    // `.date(2)`, and a precision of `-1` or `2.0` for the four methods that take one, which
+    // PostgreSQL's reader refuses as this one does.
+    assert_eq(path_refused, 9)
     assert_eq(not_a_call, 0)
+    // The `to_char` and template-cache `count(*)` queries.
+    assert_eq(outside_paths, 2)
     // The `x && y`, `x || y` and string-comparison tables, checked row by row in the next test.
     assert_eq(multi_line, 3)
-    // The datetime methods, which this evaluator does not run.
-    assert_eq(datetime, 289)
 
 /** The cells of a `psql` table row. */
 private cells(row: string) -> Buf[string]
@@ -652,7 +737,7 @@ an_undefined_variable_is_a_hard_error()
 
 @test
 vars_must_be_an_object()
-    val r = json_path_query(parse_json_path("$").unwrap(), doc("1"), JsonPathArgs(doc("[1]"), true))
+    val r = json_path_query(parse_json_path("$").unwrap(), doc("1"), json_path_args().with_vars(doc("[1]")).with_silent(true))
 
     assert_eq(render(r), "ERROR: \"vars\" argument is not an object")
     assert_eq(r.unwrap_err().reason, "invalid_parameter_value")
@@ -748,13 +833,6 @@ keyvalue_method_and_its_ids()
     assert_eq(q("{}", "$.keyvalue()"), "")
     assert_eq(q("1", "$.keyvalue()"), "ERROR: jsonpath item method .keyvalue() can only be applied to an object")
     assert_eq(why("[1]", "$.keyvalue()"), "sql_json_object_not_found")
-
-@test
-datetime_methods_are_reported_as_unsupported()
-    assert_eq(why("\"2020-01-01\"", "$.datetime()"), "feature_not_supported")
-    assert_eq(why("\"2020-01-01\"", "$.date()"), "feature_not_supported")
-    assert_eq(why("\"12:00\"", "$.time()"), "feature_not_supported")
-    assert_eq(why("\"12:00\"", "$.timestamp_tz(2)"), "feature_not_supported")
 
 // ---- exists and match
 
