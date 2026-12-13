@@ -1,0 +1,226 @@
+module sh.sysl.json
+
+import sysl.text.{StrBuilder, parse_real, str_builder}
+
+// An exact decimal number with a display scale: what a JSON document or an SQL/JSON path writes,
+// kept to the last digit.
+//
+// **The value is `digits` times ten to the minus `scale`**, and the scale is also how many digits the
+// text form puts after the point -- so `1.0` and `1.00` are equal in value and still two different
+// decimals, the way SQL's `numeric` keeps them apart. The reading is `numeric`'s: an exponent moves
+// the point, and the scale is the fraction's digit count less the exponent and never below zero, so
+// `1.5e3` is `1500` and `1e-3` is `0.001`. The limits are `numeric`'s too, so that every value read
+// here is one a database holding `numeric` can store: at most `DecimalMaxScale` digits after the
+// point and `DecimalMaxWhole` before it.
+
+/** The most digits a decimal may have after its point. */
+const DecimalMaxScale: u32 = 16383
+
+/** The most digits a decimal may have before its point. */
+const DecimalMaxWhole: usize = 131072
+
+/** Why a text is not a decimal. */
+enum DecimalError
+    /** The text is not a decimal number at all. */
+    Syntax
+    /** The text is a number, but past `DecimalMaxScale` or `DecimalMaxWhole`. */
+    OutOfRange
+
+/** An exact decimal number. `digits` is the magnitude with the point removed: ASCII digits with no
+ * leading zero, `"0"` for zero. Zero is never `negative`. Build one with `parse_decimal` or
+ * `decimal_of_long`, which keep those rules.
+ *
+ * Two decimals are `==` when they print alike: the same value and the same scale. `same` and
+ * `compare` look at the value only.
+ */
+struct Decimal derives Eq
+    negative: bool
+    digits: string
+    scale: u32
+
+    is_zero(self) -> bool = self.digits == "0"
+
+    /** The same digits and scale with the other sign; zero stays zero. */
+    neg(self) -> Decimal = if self.is_zero() then self else Decimal(!self.negative, self.digits, self.scale)
+
+    /** Whether the value has no fraction digits written: a scale of zero. */
+    is_integer(self) -> bool = self.scale == 0
+
+    /** The text form: `-`, the whole part, and `.` with exactly `scale` digits when the scale is
+     * above zero -- `numeric`'s output form, which reads back as an equal decimal.
+     */
+    to_text(self) -> string
+        var out = str_builder()
+
+        if self.negative then out.push("-")
+
+        val n = self.digits.len
+        val k = usize(self.scale)
+
+        if k == 0
+            out.push(self.digits)
+        elif n > k
+            out.push(self.digits[0..<n - k])
+            out.push(".")
+            out.push(self.digits[n - k..<n])
+        else
+            out.push("0.")
+
+            for _ in 0..<k - n do out.push("0")
+
+            out.push(self.digits)
+
+        out.finish()
+
+    to_string(self) -> string = self.to_text()
+
+    /** The nearest `real`, correctly rounded; an infinity past every finite one. */
+    to_real(self) -> real = parse_real(self.to_text()).unwrap_or(0.0)
+
+    /** The value as a `long`, where it is a whole number that fits one. */
+    to_long(self) -> Option[long]
+        if self.scale != 0 || self.digits.len > 19 then return None
+
+        var acc: ulong = 0
+
+        for b in self.digits.bytes
+            val d = ulong(b - u8('0'))
+
+            if acc > (18446744073709551615 - d) / 10 then return None
+
+            acc = acc * 10 + d
+
+        if !self.negative && acc <= 9223372036854775807 then return Some(long(acc))
+        if self.negative && acc <= 9223372036854775808 then
+            return Some(if acc == 9223372036854775808 then -9223372036854775807 - 1 else -long(acc))
+
+        None
+
+    /** -1, 0 or 1 as this value is below, equal to or above `other`'s, whatever their scales. */
+    compare(self, other: Decimal) -> i32
+        if self.negative != other.negative then return if self.negative then -1 else 1
+
+        val m = dec_compare_magnitude(self, other)
+
+        if self.negative then -m else m
+
+    /** Whether the two are equal in value, whatever their scales: `1.0` is the same as `1.00`. */
+    same(self, other: Decimal) -> bool = self.compare(other) == 0
+end Decimal
+
+// The magnitudes of `a` and `b` compared, after padding the one with the smaller scale with zeros.
+private dec_compare_magnitude(a: Decimal, b: Decimal) -> i32
+    if a.is_zero() || b.is_zero()
+        if a.is_zero() && b.is_zero() then return 0
+
+        return if a.is_zero() then -1 else 1
+
+    val x = if a.scale < b.scale then dec_pad(a.digits, b.scale - a.scale) else a.digits
+    val y = if b.scale < a.scale then dec_pad(b.digits, a.scale - b.scale) else b.digits
+
+    if x.len != y.len then return if x.len < y.len then -1 else 1
+    if x == y then return 0
+
+    if x < y then -1 else 1
+
+private dec_pad(digits: string, zeros: u32) -> string
+    var out = str_builder()
+
+    out.push(digits)
+
+    for _ in 0..<usize(zeros) do out.push("0")
+
+    out.finish()
+
+/** `n` as a decimal of scale zero. */
+decimal_of_long(n: long) -> Decimal
+    if n >= 0 then return Decimal(false, s"$n", 0)
+
+    val text = s"$n"
+
+    Decimal(true, text[1..<text.len], 0)
+
+/** `text` read as a decimal: an optional sign, at least one digit, optionally `.` and at least one
+ * digit, optionally `e` or `E`, a sign and at least one digit. Leading zeros are allowed and dropped.
+ * The scale is the fraction's digit count less the exponent, and never below zero; `-0` is zero.
+ */
+parse_decimal(text: string) -> Result[Decimal, DecimalError]
+    val b = text.bytes
+    val n = text.len
+    var i: usize = 0
+    var negative = false
+
+    if i < n && (b[i] == u8('+') || b[i] == u8('-'))
+        negative = b[i] == u8('-')
+        i += 1
+
+    val whole_at = i
+
+    while i < n && dec_is_digit(b[i]) do i += 1
+
+    if i == whole_at then return Err(DecimalError.Syntax)
+
+    val whole = text[whole_at..<i]
+    var frac = ""
+
+    if i < n && b[i] == u8('.')
+        i += 1
+
+        val frac_at = i
+
+        while i < n && dec_is_digit(b[i]) do i += 1
+
+        if i == frac_at then return Err(DecimalError.Syntax)
+
+        frac = text[frac_at..<i]
+
+    var expo: long = 0
+
+    if i < n && (b[i] == u8('e') || b[i] == u8('E'))
+        i += 1
+
+        var eneg = false
+
+        if i < n && (b[i] == u8('+') || b[i] == u8('-'))
+            eneg = b[i] == u8('-')
+            i += 1
+
+        val exp_at = i
+
+        while i < n && dec_is_digit(b[i])
+            if expo < 100000000 then expo = expo * 10 + long(b[i] - u8('0'))
+
+            i += 1
+
+        if i == exp_at then return Err(DecimalError.Syntax)
+        if eneg then expo = -expo
+
+    if i != n then return Err(DecimalError.Syntax)
+
+    decimal_of_parts(negative, whole + frac, long(frac.len) - expo)
+
+/** The decimal `negative`, `digits` (ASCII digits, leading zeros allowed) times ten to the minus
+ * `scale`; a negative `scale` appends zeros. Past the limits is `OutOfRange`.
+ */
+decimal_of_parts(negative: bool, digits: string, scale: long) -> Result[Decimal, DecimalError]
+    val dscale: long = if scale > 0 then scale else 0
+
+    if dscale > long(DecimalMaxScale) then return Err(DecimalError.OutOfRange)
+
+    var lead: usize = 0
+
+    while lead < digits.len && digits.bytes[lead] == u8('0') do lead += 1
+
+    if lead == digits.len then return Ok(Decimal(false, "0", u32(dscale)))
+
+    // The count of digits before the point decides whether the value fits before it is built.
+    val whole = long(digits.len - lead) - scale
+
+    if whole > long(DecimalMaxWhole) then return Err(DecimalError.OutOfRange)
+
+    val significant = digits[lead..<digits.len]
+    val text = if scale < 0 then dec_pad(significant, u32(-scale)) else significant
+
+    Ok(Decimal(negative, text, u32(dscale)))
+
+private dec_is_digit(c: u8) -> bool = c >= u8('0') && c <= u8('9')
