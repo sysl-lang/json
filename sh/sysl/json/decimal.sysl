@@ -1,5 +1,6 @@
 module sh.sysl.json
 
+import sysl.math.bigint.{BigInt, div_rem, from_int, negate, parse_radix, pow, to_string, zero}
 import sysl.text.{StrBuilder, parse_real, str_builder}
 
 // An exact decimal number with a display scale: what a JSON document or an SQL/JSON path writes,
@@ -23,8 +24,12 @@ const DecimalMaxWhole: usize = 131072
 enum DecimalError
     /** The text is not a decimal number at all. */
     Syntax
-    /** The text is a number, but past `DecimalMaxScale` or `DecimalMaxWhole`. */
+    /** The text is a number, but past `DecimalMaxScale` or `DecimalMaxWhole`; or arithmetic's result
+     * would be.
+     */
     OutOfRange
+    /** A division or a remainder by zero. */
+    DivisionByZero
 
 /** An exact decimal number. `digits` is the magnitude with the point removed: ASCII digits with no
  * leading zero, `"0"` for zero. Zero is never `negative`. Build one with `parse_decimal` or
@@ -106,7 +111,140 @@ struct Decimal derives Eq
 
     /** Whether the two are equal in value, whatever their scales: `1.0` is the same as `1.00`. */
     same(self, other: Decimal) -> bool = self.compare(other) == 0
+
+    /** The magnitude, keeping the scale. */
+    abs(self) -> Decimal = Decimal(false, self.digits, self.scale)
+
+    /** The sum, at the larger of the two scales -- `numeric`'s rule. */
+    add(self, other: Decimal) -> Result[Decimal, DecimalError]
+        val s = if self.scale > other.scale then self.scale else other.scale
+
+        dec_of_big(dec_scaled(self, s) + dec_scaled(other, s), long(s))
+
+    /** The difference, at the larger of the two scales. */
+    sub(self, other: Decimal) -> Result[Decimal, DecimalError] = self.add(other.neg())
+
+    /** The product, exact: its scale is the sum of the two scales. */
+    mul(self, other: Decimal) -> Result[Decimal, DecimalError] =
+        dec_of_big(dec_big(self) * dec_big(other), long(self.scale) + long(other.scale))
+
+    /** The quotient as `numeric` divides: rounded half away from zero at the scale PostgreSQL's
+     * `select_div_scale` picks -- at least sixteen significant digits, at least either operand's
+     * scale, at most 1000. Dividing by zero is `DivisionByZero`.
+     */
+    div(self, other: Decimal) -> Result[Decimal, DecimalError]
+        if other.is_zero() then return Err(DecimalError.DivisionByZero)
+
+        val a = dec_nbase_lead(self)
+        val b = dec_nbase_lead(other)
+        var qweight = a.0 - b.0
+
+        if a.1 <= b.1 then qweight -= 1
+
+        var rscale: long = 16 - qweight * 4
+
+        if rscale < long(self.scale) then rscale = long(self.scale)
+        if rscale < long(other.scale) then rscale = long(other.scale)
+        if rscale < 0 then rscale = 0
+        if rscale > 1000 then rscale = 1000
+
+        val n = dec_big(self) * pow(from_int(10), usize(rscale + long(other.scale)))
+        val d = dec_big(other) * pow(from_int(10), usize(self.scale))
+
+        dec_of_big(dec_div_round(n, d), rscale)
+
+    /** The remainder of the quotient truncated toward zero, with the dividend's sign and the larger
+     * of the two scales -- `numeric`'s `%`. Dividing by zero is `DivisionByZero`.
+     */
+    rem(self, other: Decimal) -> Result[Decimal, DecimalError]
+        if other.is_zero() then return Err(DecimalError.DivisionByZero)
+
+        val s = if self.scale > other.scale then self.scale else other.scale
+
+        dec_of_big(div_rem(dec_scaled(self, s), dec_scaled(other, s)).1, long(s))
+
+    /** The value rounded half away from zero to `scale` digits after the point; a negative `scale`
+     * rounds to tens, hundreds and so on. The result's scale is `scale`, or zero below zero.
+     */
+    round(self, scale: long) -> Result[Decimal, DecimalError] = self.requantize(scale, 0)
+
+    /** The value truncated toward zero to `scale` digits after the point. */
+    trunc(self, scale: long) -> Result[Decimal, DecimalError] = self.requantize(scale, 1)
+
+    /** The largest whole number not above the value. */
+    floor(self) -> Result[Decimal, DecimalError] = self.requantize(0, if self.negative then 2 else 1)
+
+    /** The smallest whole number not below the value. */
+    ceil(self) -> Result[Decimal, DecimalError] = self.requantize(0, if self.negative then 1 else 2)
+
+    // `mode` 0 rounds half away from zero, 1 truncates, 2 rounds away from zero.
+    private requantize(self, scale: long, mode: int) -> Result[Decimal, DecimalError]
+        if scale >= long(self.scale)
+            if scale > long(DecimalMaxScale) then return Err(DecimalError.OutOfRange)
+
+            return Ok(dec_rescale(self, scale))
+
+        val cut = pow(from_int(10), usize(long(self.scale) - scale))
+        val qr = div_rem(big_abs(dec_big(self)), cut)
+        var q = qr.0
+
+        if mode == 0 && !(qr.1 + qr.1 < cut) then q = q + from_int(1)
+        if mode == 2 && !qr.1.is_zero() then q = q + from_int(1)
+        if self.negative then q = negate(q)
+
+        if scale >= 0 then return dec_of_big(q, scale)
+
+        dec_of_big(q * pow(from_int(10), usize(-scale)), 0)
 end Decimal
+
+// The digits as a signed integer: the value times ten to the scale.
+private dec_big(d: Decimal) -> BigInt
+    val m = parse_radix(d.digits, 10).unwrap_or(zero())
+
+    if d.negative then negate(m) else m
+
+// The value times ten to `s`, for an `s` not below the decimal's scale.
+private dec_scaled(d: Decimal, s: u32) -> BigInt =
+    if s == d.scale then dec_big(d) else dec_big(d) * pow(from_int(10), usize(s - d.scale))
+
+// `v` times ten to the minus `scale`, checked against the limits.
+private dec_of_big(v: BigInt, scale: long) -> Result[Decimal, DecimalError] =
+    decimal_of_parts(v.sign() < 0, to_string(big_abs(v)), scale)
+
+private big_abs(v: BigInt) -> BigInt = if v.sign() < 0 then negate(v) else v
+
+// The same value written with `scale` digits after the point, where `scale` is not below its own.
+private dec_rescale(d: Decimal, scale: long) -> Decimal
+    if scale <= long(d.scale) then return d
+    if d.is_zero() then return Decimal(false, "0", u32(scale))
+
+    Decimal(d.negative, dec_pad(d.digits, u32(scale - long(d.scale))), u32(scale))
+
+// `n / d` rounded half away from zero.
+private dec_div_round(n: BigInt, d: BigInt) -> BigInt
+    val qr = div_rem(n, d)
+    val r = big_abs(qr.1)
+
+    if r + r < big_abs(d) then return qr.0
+
+    if (n.sign() < 0) != (d.sign() < 0) then qr.0 - from_int(1) else qr.0 + from_int(1)
+
+// The weight and the value of the leading base-10000 digit of `numeric`'s storage of `d`: what
+// `select_div_scale` reads. Zero is weight 0, digit 0.
+private dec_nbase_lead(d: Decimal) -> (long, long)
+    if d.is_zero() then return (0, 0)
+
+    val e = long(d.digits.len) - long(d.scale) - 1
+    val w = if e >= 0 then e / 4 else -((-e + 3) / 4)
+    val k = e - 4 * w + 1
+    var v: long = 0
+
+    for i in 0..<usize(k)
+        val digit = if i < d.digits.len then long(d.digits.bytes[i] - u8('0')) else 0
+
+        v = v * 10 + digit
+
+    (w, v)
 
 // The magnitudes of `a` and `b` compared, after padding the one with the smaller scale with zeros.
 private dec_compare_magnitude(a: Decimal, b: Decimal) -> i32

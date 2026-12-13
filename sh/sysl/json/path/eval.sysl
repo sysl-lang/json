@@ -1,0 +1,1298 @@
+module sh.sysl.json.path
+
+import sh.sysl.json.{Decimal, DecimalError, Json, Member, decimal_of_long, decimal_of_parts, jsonb_of, parse_decimal}
+import sh.sysl.regex.{Regex, regex_compile_with}
+import sysl.buf.{Buf, buf}
+import sysl.math.bigint.{parse_radix, to_string}
+import sysl.text.parse_real
+
+// Running an SQL/JSON path against a document, as PostgreSQL 17's `jsonpath_exec.c` runs one.
+//
+// The evaluator is that file's, function for function: an item is run against an input and either
+// appends what it yields to a list or, where nothing needs the items themselves, stops at the first
+// one (`want` false, PostgreSQL's null `found`). The modes are PostgreSQL's too. Lax mode unwraps an
+// array that an accessor expecting something else is applied to, wraps a non-array that an array
+// accessor is applied to, and ignores structural errors -- a missing key, an accessor applied to the
+// wrong shape, a subscript out of bounds -- by yielding nothing. Strict mode raises them.
+//
+// An error is raised in one of two ways, as in PostgreSQL. Most are *soft*: with `silent` set, or
+// inside a predicate (whose operands are evaluated with errors suppressed, so that an error makes the
+// predicate unknown), a soft error stops the item and yields nothing; otherwise it ends the whole
+// evaluation. A few are *hard* and end the evaluation whatever `silent` says: a variable the path
+// names that `vars` does not hold, `vars` not being an object, and a datetime method, which this
+// evaluator does not run.
+//
+// The document is read through its `jsonb` view (`jsonb_of`): an object's members are ordered by key
+// length and then bytes and a repeated key keeps its last value, which is the order `.*`, `.**` and
+// `.keyvalue()` visit them in and what `jsonb_path_query` answers.
+
+/** What a path is run with besides the document: the values of its `$name` variables, an object
+ * whose members are the variables; and `silent`, which suppresses every soft error -- a structural
+ * error in strict mode, a non-numeric operand, a division by zero, a bad cast -- the way the
+ * `silent` argument of PostgreSQL's `jsonb_path_*` functions does. The `@?` and `@@` operators are
+ * silent.
+ */
+struct JsonPathArgs
+    vars: Json
+    silent: bool
+
+    /** The same arguments with `vars` as the variables. */
+    with_vars(self, vars: Json) -> JsonPathArgs = JsonPathArgs(vars, self.silent)
+
+    /** The same arguments with errors silent or not. */
+    with_silent(self, silent: bool) -> JsonPathArgs = JsonPathArgs(self.vars, silent)
+
+/** No variables, and errors raised: the defaults of PostgreSQL's `jsonb_path_*` functions. */
+json_path_args() -> JsonPathArgs = JsonPathArgs(Json.Obj(buf[Member]()), false)
+
+/** Every item `path` yields from `doc`, in order -- `jsonb_path_query`. An error that `args.silent`
+ * suppresses ends the evaluation and the items yielded until then are the answer, as in PostgreSQL.
+ */
+json_path_query(path: JsonPath, doc: Json, args: JsonPathArgs) -> Result[Buf[Json], JsonPathError]
+    val out = jp_run(path, doc, args, true)
+
+    if out.abort.is_some() then return Err(out.abort.unwrap())
+
+    val items = buf[Json]()
+
+    for it in out.items do items.push(it.v)
+
+    Ok(items)
+
+/** The first item `path` yields from `doc`, if any -- `jsonb_path_query_first`. */
+json_path_query_first(path: JsonPath, doc: Json, args: JsonPathArgs) -> Result[Option[Json], JsonPathError]
+    val all = json_path_query(path, doc, args)?
+
+    Ok(if all.len() == 0 then None else Some(all[0]))
+
+/** Whether `path` yields any item from `doc` -- `jsonb_path_exists`, and `@?` when `args.silent`.
+ * `None` is SQL's unknown: a soft error that `args.silent` suppressed. In strict mode every item is
+ * evaluated, so that an error anywhere is seen; in lax mode the first item answers.
+ */
+json_path_exists(path: JsonPath, doc: Json, args: JsonPathArgs) -> Result[Option[bool], JsonPathError]
+    val out = jp_run(path, doc, args, false)
+
+    if out.abort.is_some() then return Err(out.abort.unwrap())
+    if out.res == JpRes.RError then return Ok(None)
+
+    Ok(Some(out.res == JpRes.ROk))
+
+/** The answer of a predicate path -- `jsonb_path_match`, and `@@` when `args.silent`. The path must
+ * yield exactly one item, `true`, `false` or `null`; `null` is SQL's unknown and is `None`. Any other
+ * result is `singleton_sql_json_item_required`, or `None` when `args.silent`.
+ */
+json_path_match(path: JsonPath, doc: Json, args: JsonPathArgs) -> Result[Option[bool], JsonPathError]
+    val out = jp_run(path, doc, args, true)
+
+    if out.abort.is_some() then return Err(out.abort.unwrap())
+
+    if out.items.len() == 1
+        out.items[0].v match
+            Bool(b) -> return Ok(Some(b))
+            Null -> return Ok(None)
+            _ -> ()
+
+    if args.silent then return Ok(None)
+
+    Err(jp_eval_error("singleton_sql_json_item_required", "single boolean result is expected"))
+
+// ---- the machinery
+
+/** An evaluation error: no offset, since it is about the document rather than the path's text. */
+private jp_eval_error(reason: string, message: string) -> JsonPathError = JsonPathError(reason, 0, message, None)
+
+// An item and, where it lies inside a document, variables or a generated object, the byte offset
+// of its `jsonb` storage within that base -- what `.keyvalue()` builds its `id` from. -1 is no offset.
+private struct JpItem
+    v: Json
+    at: long
+
+// The outcome of running an item: PostgreSQL's `jperNotFound`, `jperOk` and `jperError`, and an
+// abort -- an error that ends the whole evaluation, which PostgreSQL raises with `ereport`.
+private enum JpRes
+    RNotFound
+    ROk
+    RError
+    RAbort
+
+// A predicate's three values, and an abort.
+private enum JpTri
+    TTrue
+    TFalse
+    TUnknown
+    TAbort
+
+private enum JpPred
+    PdCmp(op: JpCmp)
+    PdStarts
+    PdRegex(pattern: string, flags: JpRegexFlags)
+
+private struct JpRegexEntry
+    pattern: string
+    flags: JpRegexFlags
+    re: Regex
+
+private struct JpCx
+    strict: bool
+    ignore: bool
+    throw: bool
+    root: Json
+    vars: Json
+    current: JpItem
+    array_size: long
+    base_id: long
+    next_id: long
+    track: bool
+    abort: Option[JsonPathError]
+    none: Buf[JpStep]
+    regexes: Buf[JpRegexEntry]
+
+private struct JpOutcome
+    res: JpRes
+    items: Buf[JpItem]
+    abort: Option[JsonPathError]
+
+private const JpMaxLevel: u32 = 4294967295
+
+private jp_run(path: JsonPath, doc: Json, args: JsonPathArgs, want: bool) -> JpOutcome
+    val items = buf[JpItem]()
+
+    if !args.vars.is_object()
+        val e = jp_eval_error("invalid_parameter_value", "\"vars\" argument is not an object")
+
+        return JpOutcome(JpRes.RAbort, items, Some(e))
+
+    val root = jsonb_of(doc)
+    var cx = JpCx(path.strict, !path.strict, !args.silent, root, jsonb_of(args.vars), JpItem(root, 0), -1, 0, 2,
+        jp_has_keyvalue(path.expr), None, buf[JpStep](), buf[JpRegexEntry]())
+    val top = JpItem(root, 0)
+
+    if path.strict && !want
+        val all = buf[JpItem]()
+        val r = jp_item(&cx, path.expr, top, all, true)
+        val res = if r == JpRes.RError || r == JpRes.RAbort then r elif all.len() == 0 then JpRes.RNotFound else JpRes.ROk
+
+        return JpOutcome(res, items, cx.abort)
+
+    val res = jp_item(&cx, path.expr, top, items, want)
+
+    JpOutcome(res, items, cx.abort)
+
+private jp_err(r: JpRes) -> bool = r == JpRes.RError || r == JpRes.RAbort
+
+// A soft error: an abort when errors are thrown, else `RError`.
+private jp_fail(cx: *JpCx, reason: string, message: string) -> JpRes
+    if !cx.throw then return JpRes.RError
+
+    cx.abort = Some(jp_eval_error(reason, message))
+    JpRes.RAbort
+
+// A hard error, raised whatever `silent` says.
+private jp_hard(cx: *JpCx, reason: string, message: string) -> JpRes
+    cx.abort = Some(jp_eval_error(reason, message))
+    JpRes.RAbort
+
+// `executeItem`: the item run against `jb`, unwrapping in lax mode.
+private jp_item(cx: *JpCx, e: JpExpr, jb: JpItem, found: Buf[JpItem], want: bool) -> JpRes =
+    jp_node(cx, e, jb, found, want)
+
+// The head of a chain is never an accessor, so whether it would unwrap does not arise.
+private jp_node(cx: *JpCx, e: JpExpr, jb: JpItem, found: Buf[JpItem], want: bool) -> JpRes = e match
+    JpChain(base, steps) -> jp_base(cx, *base, steps, jb, found, want)
+    _ -> jp_base(cx, e, cx.none, jb, found, want)
+
+// `executeNextItem`: step `k` applied to `v`, or `v` yielded when there is none.
+private jp_next(cx: *JpCx, steps: Buf[JpStep], k: usize, v: JpItem, found: Buf[JpItem], want: bool) -> JpRes
+    if k < steps.len() then return jp_step(cx, steps, k, v, found, want, !cx.strict)
+    if want then found.push(v)
+
+    JpRes.ROk
+
+private jp_value(v: Json) -> JpItem = JpItem(v, -1)
+
+// The head of a chain (or a whole expression with no accessors), followed by `steps`.
+private jp_base(cx: *JpCx, e: JpExpr, steps: Buf[JpStep], jb: JpItem, found: Buf[JpItem], want: bool) -> JpRes
+    val has_next = steps.len() > 0
+
+    e match
+        JpNull -> if !has_next && !want then JpRes.ROk else jp_next(cx, steps, 0, jp_value(Json.Null), found, want)
+        JpBool(b) -> if !has_next && !want then JpRes.ROk else jp_next(cx, steps, 0, jp_value(Json.Bool(b)), found, want)
+        JpNum(n) -> if !has_next && !want then JpRes.ROk else jp_next(cx, steps, 0, jp_value(jp_json_of(n.value)), found, want)
+        JpStr(s) -> if !has_next && !want then JpRes.ROk else jp_next(cx, steps, 0, jp_value(Json.Str(s)), found, want)
+        JpVar(name) -> jp_variable(cx, name, steps, found, want)
+        JpRoot ->
+            val saved = cx.base_id
+
+            cx.base_id = 0
+
+            val r = jp_next(cx, steps, 0, JpItem(cx.root, 0), found, want)
+
+            cx.base_id = saved
+            r
+        JpCurrent -> jp_next(cx, steps, 0, cx.current, found, want)
+        JpLast ->
+            if !has_next && !want then return JpRes.ROk
+
+            jp_next(cx, steps, 0, jp_value(Json.Int(cx.array_size - 1)), found, want)
+        JpBinary(op, l, r) -> jp_arith(cx, op, *l, *r, jb, steps, found, want)
+        JpUnary(sign, a) -> jp_unary(cx, sign, *a, jb, steps, found, want)
+        JpChain(_, _) -> jp_node(cx, e, jb, found, want)
+        _ ->
+            val t = jp_bool(cx, e, jb)
+
+            if t == JpTri.TAbort then return JpRes.RAbort
+            if !has_next && !want then return JpRes.ROk
+
+            val v = t match
+                TTrue -> Json.Bool(true)
+                TFalse -> Json.Bool(false)
+                _ -> Json.Null
+
+            jp_next(cx, steps, 0, jp_value(v), found, want)
+
+private jp_variable(cx: *JpCx, name: string, steps: Buf[JpStep], found: Buf[JpItem], want: bool) -> JpRes
+    var index: long = -1
+
+    cx.vars match
+        Obj(ms) ->
+            for i in 0..<ms.len()
+                if ms[i].key == name then index = long(i)
+        _ -> ()
+
+    if index < 0 then return jp_hard(cx, "undefined_object", s"could not find jsonpath variable \"$name\"")
+
+    val v = jp_child(cx, JpItem(cx.vars, 0), usize(index))
+    val saved = cx.base_id
+
+    if v.v.is_array() || v.v.is_object() then cx.base_id = 1
+
+    val r = jp_next(cx, steps, 0, if v.v.is_array() || v.v.is_object() then v else jp_value(v.v), found, want)
+
+    cx.base_id = saved
+    r
+
+// One accessor, `steps[k]`, applied to `jb`.
+private jp_step(cx: *JpCx, steps: Buf[JpStep], k: usize, jb: JpItem, found: Buf[JpItem], want: bool, unwrap: bool) -> JpRes
+    val has_next = k + 1 < steps.len()
+    val after: long = if has_next then long(k + 1) else -1
+
+    steps[k] match
+        JsKey(name) -> jb.v match
+            Obj(ms) ->
+                var index: long = -1
+
+                for i in 0..<ms.len()
+                    if ms[i].key == name then index = long(i)
+
+                if index >= 0 then return jp_next(cx, steps, k + 1, jp_child(cx, jb, usize(index)), found, want)
+                if cx.ignore then return JpRes.RNotFound
+
+                jp_fail(cx, "sql_json_member_not_found", s"JSON object does not contain key \"$name\"")
+            Arr(_) if unwrap -> jp_unwrap_array(cx, steps, long(k), jb, found, want, false)
+            _ ->
+                if cx.ignore then return JpRes.RNotFound
+
+                jp_fail(cx, "sql_json_member_not_found", "jsonpath member accessor can only be applied to an object")
+        JsAnyArray ->
+            if jb.v.is_array() then return jp_any(cx, steps, after, jb, found, want, 1, 1, 1, false, !cx.strict)
+            if !cx.strict then return jp_next(cx, steps, k + 1, jb, found, want)
+            if cx.ignore then return JpRes.RNotFound
+
+            jp_fail(cx, "sql_json_array_not_found", "jsonpath wildcard array accessor can only be applied to an array")
+        JsAnyKey ->
+            if jb.v.is_object() then return jp_any(cx, steps, after, jb, found, want, 1, 1, 1, false, !cx.strict)
+            if unwrap && jb.v.is_array() then return jp_unwrap_array(cx, steps, long(k), jb, found, want, false)
+            if cx.ignore then return JpRes.RNotFound
+
+            jp_fail(cx, "sql_json_object_not_found", "jsonpath wildcard member accessor can only be applied to an object")
+        JsIndex(subs) -> jp_index(cx, steps, k, subs, jb, found, want)
+        JsAny(first, last) ->
+            val f = jp_level(first)
+            val l = jp_level(last)
+            var res = JpRes.RNotFound
+
+            if f == 0
+                val saved = cx.ignore
+
+                cx.ignore = true
+                res = jp_next(cx, steps, k + 1, jb, found, want)
+                cx.ignore = saved
+
+                if res == JpRes.RAbort then return res
+                if res == JpRes.ROk && !want then return res
+
+            if jb.v.is_array() || jb.v.is_object() then res = jp_any(cx, steps, after, jb, found, want, 1, f, l, true, !cx.strict)
+
+            res
+        JsFilter(p) ->
+            if unwrap && jb.v.is_array() then return jp_unwrap_array(cx, steps, long(k), jb, found, want, false)
+
+            jp_nested_bool(cx, *p, jb) match
+                TAbort -> JpRes.RAbort
+                TTrue -> jp_next(cx, steps, k + 1, jb, found, want)
+                _ -> JpRes.RNotFound
+        JsMethod(m) -> jp_method(cx, steps, k, m, jb, found, want, unwrap)
+        JsDecimal(p, s) -> jp_number(cx, steps, k, true, p, s, jb, found, want, unwrap)
+        JsDatetime(_) -> jp_hard(cx, "feature_not_supported", "jsonpath item method .datetime() is not supported by this evaluator")
+        JsTime(kind, _) ->
+            val name = kind match
+                JkTime -> "time"
+                JkTimeTz -> "time_tz"
+                JkTimestamp -> "timestamp"
+                JkTimestampTz -> "timestamp_tz"
+
+            jp_hard(cx, "feature_not_supported", s"jsonpath item method .$name() is not supported by this evaluator")
+
+private jp_level(l: JpLevel) -> u32 = l match
+    LvNum(n) -> n
+    LvLast -> JpMaxLevel
+
+// `executeItemUnwrapTargetArray`: step `k` applied to each element of the array `jb`.
+private jp_unwrap_array(cx: *JpCx, steps: Buf[JpStep], k: long, jb: JpItem, found: Buf[JpItem], want: bool, unwrap_elements: bool) -> JpRes =
+    jp_any(cx, steps, k, jb, found, want, 1, 1, 1, false, unwrap_elements)
+
+// `executeAnyItem`: the members or elements of `jb` at levels `first` to `last` below it, each with
+// step `k` applied, or yielded where `k` is -1.
+private jp_any(cx: *JpCx, steps: Buf[JpStep], k: long, jb: JpItem, found: Buf[JpItem], want: bool, level: u32, first: u32, last: u32,
+        ignore: bool, unwrap_next: bool) -> JpRes
+    var res = JpRes.RNotFound
+
+    if level > last then return res
+
+    for v in jp_children(cx, jb)
+        val container = v.v.is_array() || v.v.is_object()
+
+        if level >= first || (first == JpMaxLevel && last == JpMaxLevel && !container)
+            if k >= 0
+                if ignore
+                    val saved = cx.ignore
+
+                    cx.ignore = true
+                    res = jp_step(cx, steps, usize(k), v, found, want, unwrap_next)
+                    cx.ignore = saved
+                else
+                    res = jp_step(cx, steps, usize(k), v, found, want, unwrap_next)
+
+                if jp_err(res) then return res
+                if res == JpRes.ROk && !want then return res
+            elif want
+                found.push(v)
+            else
+                return JpRes.ROk
+
+        if level < last && container
+            res = jp_any(cx, steps, k, v, found, want, level + 1, first, last, ignore, unwrap_next)
+
+            if jp_err(res) then return res
+            if res == JpRes.ROk && !want then return res
+
+    res
+
+// `[subscript, …]` applied to `jb`; in lax mode a non-array is an array of one.
+private jp_index(cx: *JpCx, steps: Buf[JpStep], k: usize, subs: Buf[JpSubscript], jb: JpItem, found: Buf[JpItem], want: bool) -> JpRes
+    val is_array = jb.v.is_array()
+
+    if !is_array && cx.strict
+        if cx.ignore then return JpRes.RNotFound
+
+        return jp_fail(cx, "sql_json_array_not_found", "jsonpath array accessor can only be applied to an array")
+
+    val saved_size = cx.array_size
+    val size: long = if is_array then long(jb.v.len()) else 1
+    val has_next = k + 1 < steps.len()
+    var res = JpRes.RNotFound
+
+    cx.array_size = size
+
+    val children = if is_array then jp_children(cx, jb) else buf[JpItem]()
+
+    for sub in subs
+        val from = jp_subscript(cx, sub.from, jb)
+
+        if jp_err(from.0)
+            res = from.0
+            break
+
+        var to = from
+
+        sub.to match
+            Some(t) -> to = jp_subscript(cx, t, jb)
+            None -> ()
+
+        if jp_err(to.0)
+            res = to.0
+            break
+
+        var lo = from.1
+        var hi = to.1
+
+        if !cx.ignore && (lo < 0 || lo > hi || hi >= size)
+            res = jp_fail(cx, "invalid_sql_json_subscript", "jsonpath array subscript is out of bounds")
+            break
+
+        if lo < 0 then lo = 0
+        if hi >= size then hi = size - 1
+
+        res = JpRes.RNotFound
+
+        var i = lo
+
+        while i <= hi
+            val v = if is_array then children[usize(i)] else jb
+
+            if !has_next && !want
+                cx.array_size = saved_size
+                return JpRes.ROk
+
+            res = jp_next(cx, steps, k + 1, v, found, want)
+
+            if jp_err(res) || (res == JpRes.ROk && !want) then break
+
+            i += 1
+
+        if jp_err(res) || (res == JpRes.ROk && !want) then break
+
+    cx.array_size = saved_size
+    res
+
+// `getArrayIndex`: a subscript evaluated to one number, truncated to an `int4`.
+private jp_subscript(cx: *JpCx, e: JpExpr, jb: JpItem) -> (JpRes, long)
+    val vals = buf[JpItem]()
+    val r = jp_item(cx, e, jb, vals, true)
+
+    if jp_err(r) then return (r, 0)
+
+    val d = if vals.len() == 1 then vals[0].v.as_decimal() else None
+
+    if d.is_none() then return (jp_fail(cx, "invalid_sql_json_subscript", "jsonpath array subscript is not a single numeric value"), 0)
+
+    val n = jp_to_int(d.unwrap().trunc(0), 2147483647)
+
+    if n.is_none() then return (jp_fail(cx, "invalid_sql_json_subscript", "jsonpath array subscript is out of integer range"), 0)
+
+    (JpRes.ROk, n.unwrap())
+
+// A whole decimal as a `long` within plus or minus `max` (and `-max - 1`).
+private jp_to_int(r: Result[Decimal, DecimalError], max: long) -> Option[long] = r match
+    Ok(d) -> d.to_long() match
+        Some(n) -> if n > max || n < -max - 1 then None else Some(n)
+        None -> None
+    Err(_) -> None
+
+// `executeItemOptUnwrapResult`: the items of `e`, each array among them replaced by its elements when
+// `unwrap` and the mode is lax.
+private jp_unwrap_result(cx: *JpCx, e: JpExpr, jb: JpItem, unwrap: bool, found: Buf[JpItem], want: bool) -> JpRes
+    if !unwrap || cx.strict then return jp_item(cx, e, jb, found, want)
+
+    val seq = buf[JpItem]()
+    val r = jp_item(cx, e, jb, seq, true)
+
+    if jp_err(r) then return r
+
+    for it in seq
+        if it.v.is_array()
+            for c in jp_children(cx, it) do found.push(c)
+        else
+            found.push(it)
+
+    r
+
+private jp_unwrap_result_quiet(cx: *JpCx, e: JpExpr, jb: JpItem, unwrap: bool, found: Buf[JpItem], want: bool) -> JpRes
+    val saved = cx.throw
+
+    cx.throw = false
+
+    val r = jp_unwrap_result(cx, e, jb, unwrap, found, want)
+
+    cx.throw = saved
+    r
+
+private jp_arith_name(op: JpArith) -> string = op match
+    JaAdd -> "+"
+    JaSub -> "-"
+    JaMul -> "*"
+    JaDiv -> "/"
+    JaMod -> "%"
+
+private jp_arith(cx: *JpCx, op: JpArith, l: JpExpr, r: JpExpr, jb: JpItem, steps: Buf[JpStep], found: Buf[JpItem], want: bool) -> JpRes
+    val ls = buf[JpItem]()
+    val lr = jp_unwrap_result(cx, l, jb, true, ls, true)
+
+    if jp_err(lr) then return lr
+
+    val rs = buf[JpItem]()
+    val rr = jp_unwrap_result(cx, r, jb, true, rs, true)
+
+    if jp_err(rr) then return rr
+
+    val name = jp_arith_name(op)
+    val a = if ls.len() == 1 then ls[0].v.as_decimal() else None
+
+    if a.is_none() then return jp_fail(cx, "singleton_sql_json_item_required", s"left operand of jsonpath operator $name is not a single numeric value")
+
+    val b = if rs.len() == 1 then rs[0].v.as_decimal() else None
+
+    if b.is_none() then return jp_fail(cx, "singleton_sql_json_item_required", s"right operand of jsonpath operator $name is not a single numeric value")
+
+    val x = a.unwrap()
+    val y = b.unwrap()
+    val out = op match
+        JaAdd -> x.add(y)
+        JaSub -> x.sub(y)
+        JaMul -> x.mul(y)
+        JaDiv -> x.div(y)
+        JaMod -> x.rem(y)
+
+    out match
+        Ok(d) ->
+            if steps.len() == 0 && !want then return JpRes.ROk
+
+            jp_next(cx, steps, 0, jp_value(jp_json_of(d)), found, want)
+        Err(DecimalError.DivisionByZero) -> jp_fail(cx, "division_by_zero", "division by zero")
+        Err(_) -> jp_fail(cx, "numeric_value_out_of_range", "value overflows numeric format")
+
+private jp_unary(cx: *JpCx, sign: JpSign, a: JpExpr, jb: JpItem, steps: Buf[JpStep], found: Buf[JpItem], want: bool) -> JpRes
+    val seq = buf[JpItem]()
+    val r = jp_unwrap_result(cx, a, jb, true, seq, true)
+
+    if jp_err(r) then return r
+
+    val has_next = steps.len() > 0
+    var res = JpRes.RNotFound
+
+    for it in seq
+        val d = it.v.as_decimal()
+
+        if d.is_some()
+            if !want && !has_next then return JpRes.ROk
+        else
+            if !want && !has_next then continue
+
+            val name = if sign == JuPlus then "+" else "-"
+
+            return jp_fail(cx, "sql_json_number_not_found", s"operand of unary jsonpath operator $name is not a numeric value")
+
+        val v = if sign == JuPlus then jp_value(it.v) else jp_value(jp_json_of(d.unwrap().neg()))
+        val r2 = jp_next(cx, steps, 0, v, found, want)
+
+        if jp_err(r2) then return r2
+
+        if r2 == JpRes.ROk
+            if !want then return r2
+
+            res = JpRes.ROk
+
+    res
+
+// ---- predicates
+
+private jp_nested_bool(cx: *JpCx, e: JpExpr, jb: JpItem) -> JpTri
+    val saved = cx.current
+
+    cx.current = jb
+
+    val t = jp_bool(cx, e, jb)
+
+    cx.current = saved
+    t
+
+private jp_bool(cx: *JpCx, e: JpExpr, jb: JpItem) -> JpTri = e match
+    JpAnd(l, r) ->
+        val a = jp_bool(cx, *l, jb)
+
+        if a == JpTri.TAbort || a == JpTri.TFalse then return a
+
+        val b = jp_bool(cx, *r, jb)
+
+        if b == JpTri.TAbort then b elif b == JpTri.TTrue then a else b
+    JpOr(l, r) ->
+        val a = jp_bool(cx, *l, jb)
+
+        if a == JpTri.TAbort || a == JpTri.TTrue then return a
+
+        val b = jp_bool(cx, *r, jb)
+
+        if b == JpTri.TFalse then a else b
+    JpNot(a) -> jp_bool(cx, *a, jb) match
+        TTrue -> JpTri.TFalse
+        TFalse -> JpTri.TTrue
+        t -> t
+    JpIsUnknown(a) -> jp_bool(cx, *a, jb) match
+        TAbort -> JpTri.TAbort
+        TUnknown -> JpTri.TTrue
+        _ -> JpTri.TFalse
+    JpCompare(op, l, r) -> jp_predicate(cx, PdCmp(op), *l, Some(*r), jb, true)
+    JpStartsWith(l, r) -> jp_predicate(cx, PdStarts, *l, Some(*r), jb, false)
+    JpLikeRegex(a, pattern, flags) -> jp_predicate(cx, PdRegex(pattern, flags), *a, None, jb, false)
+    JpExists(a) ->
+        if cx.strict
+            val vals = buf[JpItem]()
+            val r = jp_unwrap_result_quiet(cx, *a, jb, false, vals, true)
+
+            if r == JpRes.RAbort then return JpTri.TAbort
+            if r == JpRes.RError then return JpTri.TUnknown
+
+            return if vals.len() == 0 then JpTri.TFalse else JpTri.TTrue
+
+        val none = buf[JpItem]()
+        val r = jp_unwrap_result_quiet(cx, *a, jb, false, none, false)
+
+        if r == JpRes.RAbort then JpTri.TAbort
+        elif r == JpRes.RError then JpTri.TUnknown
+        elif r == JpRes.ROk then JpTri.TTrue
+        else JpTri.TFalse
+    _ -> JpTri.TUnknown
+
+// `executePredicate`: the predicate over every pair of the operands' items. In lax mode the first true
+// pair answers true; in strict mode an unknown pair anywhere answers unknown.
+private jp_predicate(cx: *JpCx, pred: JpPred, l: JpExpr, r: Option[JpExpr], jb: JpItem, unwrap_right: bool) -> JpTri
+    val ls = buf[JpItem]()
+    val lr = jp_unwrap_result_quiet(cx, l, jb, true, ls, true)
+
+    if lr == JpRes.RAbort then return JpTri.TAbort
+    if lr == JpRes.RError then return JpTri.TUnknown
+
+    val rs = buf[JpItem]()
+
+    r match
+        Some(re) ->
+            val rr = jp_unwrap_result_quiet(cx, re, jb, unwrap_right, rs, true)
+
+            if rr == JpRes.RAbort then return JpTri.TAbort
+            if rr == JpRes.RError then return JpTri.TUnknown
+        None -> ()
+
+    var error = false
+    var found = false
+
+    for a in ls
+        val n = if r.is_some() then rs.len() else 1
+
+        for j in 0..<n
+            val t = pred match
+                PdCmp(op) -> jp_compare(op, a.v, rs[j].v)
+                PdStarts -> jp_starts_with(a.v, rs[j].v)
+                PdRegex(pattern, flags) -> jp_like_regex(cx, a.v, pattern, flags)
+
+            if t == JpTri.TUnknown
+                if cx.strict then return JpTri.TUnknown
+
+                error = true
+            elif t == JpTri.TTrue
+                if !cx.strict then return JpTri.TTrue
+
+                found = true
+
+    if found then JpTri.TTrue elif error then JpTri.TUnknown else JpTri.TFalse
+
+// The kind of an item as `compareItems` sees it: null, boolean, number, string, or a container.
+private jp_kind(v: Json) -> int = v match
+    Null -> 0
+    Bool(_) -> 1
+    Str(_) -> 3
+    Arr(_) -> 4
+    Obj(_) -> 4
+    _ -> 2
+
+/** PostgreSQL's `compareItems`: items of two different kinds compare unknown, except that `null`
+ * is unequal to everything else; containers compare unknown; strings compare by bytes, which is
+ * code-point order.
+ */
+private jp_compare(op: JpCmp, a: Json, b: Json) -> JpTri
+    val ka = jp_kind(a)
+    val kb = jp_kind(b)
+
+    if ka != kb
+        if ka == 0 || kb == 0 then return if op == JcNe then JpTri.TTrue else JpTri.TFalse
+
+        return JpTri.TUnknown
+
+    if ka == 4 then return JpTri.TUnknown
+
+    val c: int = ka match
+        0 -> 0
+        1 -> jp_cmp_bool(a.as_bool().unwrap(), b.as_bool().unwrap())
+        2 -> jp_cmp_num(a, b)
+        _ -> jp_cmp_str(a.as_str().unwrap(), b.as_str().unwrap())
+
+    val t = op match
+        JcEq -> c == 0
+        JcNe -> c != 0
+        JcLt -> c < 0
+        JcLe -> c <= 0
+        JcGt -> c > 0
+        JcGe -> c >= 0
+
+    if t then JpTri.TTrue else JpTri.TFalse
+
+private jp_cmp_bool(x: bool, y: bool) -> int = if x == y then 0 elif x then 1 else -1
+
+private jp_cmp_num(a: Json, b: Json) -> int
+    a match
+        Int(x) -> b match
+            Int(y) -> return if x == y then 0 elif x < y then -1 else 1
+            _ -> ()
+        _ -> ()
+
+    int(a.as_decimal().unwrap().compare(b.as_decimal().unwrap()))
+
+private jp_cmp_str(x: string, y: string) -> int = if x == y then 0 elif x < y then -1 else 1
+
+private jp_starts_with(whole: Json, prefix: Json) -> JpTri
+    val w = whole.as_str()
+    val p = prefix.as_str()
+
+    if w.is_none() || p.is_none() then return JpTri.TUnknown
+
+    if w.unwrap().starts_with(p.unwrap()) then JpTri.TTrue else JpTri.TFalse
+
+private jp_like_regex(cx: *JpCx, v: Json, pattern: string, flags: JpRegexFlags) -> JpTri
+    val s = v.as_str()
+
+    if s.is_none() then return JpTri.TUnknown
+
+    for e in cx.regexes
+        if e.pattern == pattern && e.flags == flags then return if e.re.is_match(s.unwrap()) then JpTri.TTrue else JpTri.TFalse
+
+    regex_compile_with(pattern, flags.regex_flags()) match
+        Ok(re) ->
+            cx.regexes.push(JpRegexEntry(pattern, flags, re))
+
+            if re.is_match(s.unwrap()) then JpTri.TTrue else JpTri.TFalse
+        Err(_) -> JpTri.TUnknown
+
+// ---- item methods
+
+private jp_method_name(m: JpMethod) -> string = m match
+    JmType -> "type"
+    JmSize -> "size"
+    JmDouble -> "double"
+    JmCeiling -> "ceiling"
+    JmFloor -> "floor"
+    JmAbs -> "abs"
+    JmKeyvalue -> "keyvalue"
+    JmBigint -> "bigint"
+    JmBoolean -> "boolean"
+    JmDate -> "date"
+    JmInteger -> "integer"
+    JmNumber -> "number"
+    JmString -> "string"
+
+private jp_method(cx: *JpCx, steps: Buf[JpStep], k: usize, m: JpMethod, jb: JpItem, found: Buf[JpItem], want: bool, unwrap: bool) -> JpRes
+    val name = jp_method_name(m)
+
+    if m == JmType then return jp_next(cx, steps, k + 1, jp_value(Json.Str(jb.v.type_name())), found, want)
+
+    if m == JmSize
+        if jb.v.is_array() then return jp_next(cx, steps, k + 1, jp_value(Json.Int(long(jb.v.len()))), found, want)
+
+        if cx.strict
+            if cx.ignore then return JpRes.RNotFound
+
+            return jp_fail(cx, "sql_json_array_not_found", "jsonpath item method .size() can only be applied to an array")
+
+        return jp_next(cx, steps, k + 1, jp_value(Json.Int(1)), found, want)
+
+    if m == JmDate then return jp_hard(cx, "feature_not_supported", "jsonpath item method .date() is not supported by this evaluator")
+
+    if unwrap && jb.v.is_array() then return jp_unwrap_array(cx, steps, long(k), jb, found, want, false)
+
+    if m == JmKeyvalue then return jp_keyvalue(cx, steps, k, jb, found, want)
+    if m == JmNumber then return jp_number(cx, steps, k, false, None, None, jb, found, want, false)
+
+    val d = jb.v.as_decimal()
+    val text = jp_numeric_text(jb.v)
+    val bad = s"jsonpath item method .$name() can only be applied to"
+
+    val out: Result[Json, JpRes] = m match
+        JmAbs -> if d.is_some() then Ok(jp_json_of(d.unwrap().abs())) else Err(jp_fail(cx, "non_numeric_sql_json_item", s"$bad a numeric value"))
+        JmFloor -> if d.is_some() then jp_rounded(cx, d.unwrap().floor()) else Err(jp_fail(cx, "non_numeric_sql_json_item", s"$bad a numeric value"))
+        JmCeiling -> if d.is_some() then jp_rounded(cx, d.unwrap().ceil()) else Err(jp_fail(cx, "non_numeric_sql_json_item", s"$bad a numeric value"))
+        JmDouble -> jb.v match
+            Str(s) -> jp_double_of(cx, s, name)
+            _ ->
+                if d.is_none() then Err(jp_fail(cx, "non_numeric_sql_json_item", s"$bad a string or numeric value"))
+                else jp_double_of(cx, text, name) match
+                    Ok(_) -> Ok(jb.v)
+                    Err(r) -> Err(r)
+        JmBigint -> jp_int_method(cx, jb.v, d, text, name, "bigint", 9223372036854775807)
+        JmInteger -> jp_int_method(cx, jb.v, d, text, name, "integer", 2147483647)
+        JmBoolean -> jb.v match
+            Bool(b) -> Ok(Json.Bool(b))
+            Str(s) -> jp_parse_bool(s) match
+                Some(b) -> Ok(Json.Bool(b))
+                None -> Err(jp_fail(cx, "non_numeric_sql_json_item", s"argument \"$s\" of jsonpath item method .$name() is invalid for type boolean"))
+            _ ->
+                if d.is_none() then Err(jp_fail(cx, "non_numeric_sql_json_item", s"$bad a boolean, string, or numeric value"))
+                else jp_parse_int(text, 2147483647) match
+                    Some(n) -> Ok(Json.Bool(n != 0))
+                    None -> Err(jp_fail(cx, "non_numeric_sql_json_item", s"argument \"$text\" of jsonpath item method .$name() is invalid for type boolean"))
+        _ -> jb.v match
+            Str(s) -> Ok(Json.Str(s))
+            Bool(b) -> Ok(Json.Str(if b then "true" else "false"))
+            _ ->
+                if d.is_some() then Ok(Json.Str(text))
+                else Err(jp_fail(cx, "non_numeric_sql_json_item", s"$bad a boolean, string, numeric, or datetime value"))
+
+    out match
+        Ok(v) -> jp_next(cx, steps, k + 1, jp_value(v), found, want)
+        Err(r) -> r
+
+private jp_rounded(cx: *JpCx, r: Result[Decimal, DecimalError]) -> Result[Json, JpRes] = r match
+    Ok(d) -> Ok(jp_json_of(d))
+    Err(_) -> Err(jp_fail(cx, "numeric_value_out_of_range", "value overflows numeric format"))
+
+// `.bigint()` and `.integer()`: a number rounded to a whole one, or a string read as one.
+private jp_int_method(cx: *JpCx, v: Json, d: Option[Decimal], text: string, name: string, ty: string, max: long) -> Result[Json, JpRes] = v match
+    Str(s) -> jp_parse_int(s, max) match
+        Some(n) -> Ok(Json.Int(n))
+        None -> Err(jp_fail(cx, "non_numeric_sql_json_item", s"argument \"$s\" of jsonpath item method .$name() is invalid for type $ty"))
+    _ ->
+        if d.is_none() then return Err(jp_fail(cx, "non_numeric_sql_json_item", s"jsonpath item method .$name() can only be applied to a string or numeric value"))
+
+        jp_to_int(d.unwrap().round(0), max) match
+            Some(n) -> Ok(Json.Int(n))
+            None -> Err(jp_fail(cx, "non_numeric_sql_json_item", s"argument \"$text\" of jsonpath item method .$name() is invalid for type $ty"))
+
+// `.double()` of a text: read as a `float8`, then back to a number as `float8_numeric` writes one,
+// with fifteen significant digits.
+private jp_double_of(cx: *JpCx, s: string, name: string) -> Result[Json, JpRes]
+    val t = s.trim()
+    val lower = t.to_lower()
+
+    if lower == "nan" || lower == "infinity" || lower == "+infinity" || lower == "-infinity" || lower == "inf" || lower == "+inf" || lower == "-inf"
+        return Err(jp_fail(cx, "non_numeric_sql_json_item", s"NaN or Infinity is not allowed for jsonpath item method .$name()"))
+
+    val invalid = s"argument \"$s\" of jsonpath item method .$name() is invalid for type double precision"
+
+    if !jp_float_syntax(t) then return Err(jp_fail(cx, "non_numeric_sql_json_item", invalid))
+
+    val x = parse_real(t) match
+        Ok(x) -> x
+        Err(_) -> return Err(jp_fail(cx, "non_numeric_sql_json_item", invalid))
+
+    if x - x != 0.0 then return Err(jp_fail(cx, "non_numeric_sql_json_item", invalid))
+    if x == 0.0 && jp_has_nonzero_mantissa(t) then return Err(jp_fail(cx, "non_numeric_sql_json_item", invalid))
+
+    parse_decimal(f"${x}%.15g") match
+        Ok(d) -> Ok(jp_json_of(d))
+        Err(_) -> Err(jp_fail(cx, "non_numeric_sql_json_item", invalid))
+
+private jp_digit(c: u8) -> bool = c >= u8('0') && c <= u8('9')
+
+// `strtod`'s decimal syntax: a sign, digits with an optional point (a digit on at least one side),
+// and an optional exponent.
+private jp_float_syntax(t: string) -> bool
+    val b = t.bytes
+    var i: usize = 0
+    var digits = 0
+
+    if i < t.len && (b[i] == u8('+') || b[i] == u8('-')) then i += 1
+
+    while i < t.len && jp_digit(b[i])
+        i += 1
+        digits += 1
+
+    if i < t.len && b[i] == u8('.')
+        i += 1
+
+        while i < t.len && jp_digit(b[i])
+            i += 1
+            digits += 1
+
+    if digits == 0 then return false
+
+    if i < t.len && (b[i] == u8('e') || b[i] == u8('E'))
+        i += 1
+
+        if i < t.len && (b[i] == u8('+') || b[i] == u8('-')) then i += 1
+
+        val at = i
+
+        while i < t.len && jp_digit(b[i]) do i += 1
+
+        if i == at then return false
+
+    i == t.len
+
+private jp_has_nonzero_mantissa(t: string) -> bool
+    for c in t.bytes
+        if c == u8('e') || c == u8('E') then return false
+        if c >= u8('1') && c <= u8('9') then return true
+
+    false
+
+// `.number()` and `.decimal([precision [, scale]])`.
+private jp_number(cx: *JpCx, steps: Buf[JpStep], k: usize, decimal: bool, precision: Option[JpNumber], scale: Option[JpNumber], jb: JpItem,
+        found: Buf[JpItem], want: bool, unwrap: bool) -> JpRes
+    val name = if decimal then "decimal" else "number"
+
+    if unwrap && jb.v.is_array() then return jp_unwrap_array(cx, steps, long(k), jb, found, want, false)
+
+    var num = decimal_of_long(0)
+    var text = ""
+
+    jb.v match
+        Str(s) ->
+            text = s
+
+            jp_numeric_in(s) match
+                NumOk(d) -> num = d
+                NumNanInf -> return jp_fail(cx, "non_numeric_sql_json_item", s"NaN or Infinity is not allowed for jsonpath item method .$name()")
+                NumBad -> return jp_fail(cx, "non_numeric_sql_json_item", s"argument \"$s\" of jsonpath item method .$name() is invalid for type numeric")
+        _ ->
+            val d = jb.v.as_decimal()
+
+            if d.is_none() then return jp_fail(cx, "non_numeric_sql_json_item", s"jsonpath item method .$name() can only be applied to a string or numeric value")
+
+            num = d.unwrap()
+            text = num.to_text()
+
+    if decimal && precision.is_some()
+        val p = jp_to_int(precision.unwrap().value.round(0), 2147483647)
+
+        if p.is_none() then return jp_fail(cx, "non_numeric_sql_json_item", s"precision of jsonpath item method .$name() is out of range for type integer")
+
+        var sc: long = 0
+
+        if scale.is_some()
+            val s = jp_to_int(scale.unwrap().value.round(0), 2147483647)
+
+            if s.is_none() then return jp_fail(cx, "non_numeric_sql_json_item", s"scale of jsonpath item method .$name() is out of range for type integer")
+
+            sc = s.unwrap()
+
+        val pr = p.unwrap()
+
+        if pr < 1 || pr > 1000 then return jp_fail(cx, "invalid_parameter_value", s"NUMERIC precision $pr must be between 1 and 1000")
+        if sc < -1000 || sc > 1000 then return jp_fail(cx, "invalid_parameter_value", s"NUMERIC scale $sc must be between -1000 and 1000")
+
+        val invalid = s"argument \"$text\" of jsonpath item method .$name() is invalid for type numeric"
+
+        num = num.round(sc) match
+            Ok(r) -> r
+            Err(_) -> return jp_fail(cx, "non_numeric_sql_json_item", invalid)
+
+        val whole: long = long(num.digits.len) - long(num.scale)
+
+        if !num.is_zero() && whole > pr - sc then return jp_fail(cx, "non_numeric_sql_json_item", invalid)
+
+    jp_next(cx, steps, k + 1, jp_value(jp_json_of(num)), found, want)
+
+private enum JpNumIn
+    NumOk(d: Decimal)
+    NumNanInf
+    NumBad
+
+// `numeric_in`: blanks around, `NaN` and the infinities, a decimal with `_` between digits, or a
+// `0x`, `0o` or `0b` integer.
+private jp_numeric_in(s: string) -> JpNumIn
+    val t = s.trim()
+    val lower = t.to_lower()
+
+    if lower == "nan" || lower == "infinity" || lower == "+infinity" || lower == "-infinity" || lower == "inf" || lower == "+inf" || lower == "-inf"
+        return NumNanInf
+
+    val radix = jp_radix_int(t)
+
+    if radix.is_some() then return radix.unwrap() match
+        Some(d) -> NumOk(d)
+        None -> NumBad
+
+    val plain = jp_strip_underscores(t)
+
+    if plain.is_none() then return NumBad
+
+    var body = plain.unwrap()
+    var neg = false
+
+    if body.len > 0 && (body.bytes[0] == u8('+') || body.bytes[0] == u8('-'))
+        neg = body.bytes[0] == u8('-')
+        body = body[1..<body.len]
+
+    if body.len > 0 && (body.bytes[0] == u8('+') || body.bytes[0] == u8('-')) then return NumBad
+
+    // `.5` and `5.` are numbers to `numeric_in`; `parse_decimal` wants a digit on both sides.
+    if body.starts_with(".") then body = "0" + body
+
+    val e = body.index_of_byte_from(u8('.'), 0)
+
+    if e.is_some()
+        val at = e.unwrap()
+
+        if at + 1 == body.len || !jp_digit(body.bytes[at + 1]) then body = body[0..<at] + body[at + 1..<body.len]
+
+    parse_decimal(body) match
+        Ok(d) -> NumOk(if neg then d.neg() else d)
+        Err(_) -> NumBad
+
+// A `0x`, `0o` or `0b` integer with an optional sign: `None` when the text is not one, `Some(None)`
+// when it is one written wrongly.
+private jp_radix_int(t: string) -> Option[Option[Decimal]]
+    var i: usize = 0
+    var neg = false
+
+    if i < t.len && (t.bytes[i] == u8('+') || t.bytes[i] == u8('-'))
+        neg = t.bytes[i] == u8('-')
+        i += 1
+
+    if i + 1 >= t.len || t.bytes[i] != u8('0') then return None
+
+    val c = t.bytes[i + 1]
+    val base: int = if c == u8('x') || c == u8('X') then 16 elif c == u8('o') || c == u8('O') then 8 elif c == u8('b') || c == u8('B') then 2 else 0
+
+    if base == 0 then return None
+
+    val rest = t[i + 2..<t.len]
+
+    if rest.len == 0 || rest.starts_with("_") || rest.ends_with("_") || rest.contains("__") then return Some(None)
+
+    val v = parse_radix(rest.replace_all("_", ""), base)
+
+    if v.is_none() then return Some(None)
+
+    decimal_of_parts(neg, to_string(v.unwrap()), 0) match
+        Ok(d) -> Some(Some(d))
+        Err(_) -> Some(None)
+
+// The text with each `_` that stands between two digits removed; `None` when one stands elsewhere.
+private jp_strip_underscores(t: string) -> Option[string]
+    if !t.contains("_") then return Some(t)
+
+    val b = t.bytes
+
+    for i in 0..<t.len
+        if b[i] == u8('_')
+            if i == 0 || i + 1 >= t.len || !jp_digit(b[i - 1]) || !jp_digit(b[i + 1]) then return None
+
+    Some(t.replace_all("_", ""))
+
+// `int4in` and `int8in`: blanks around, a sign, and decimal digits with `_` between them, or a `0x`,
+// `0o` or `0b` integer; within plus or minus `max`.
+private jp_parse_int(s: string, max: long) -> Option[long]
+    val t = s.trim()
+    val radix = jp_radix_int(t)
+
+    if radix.is_some() then return radix.unwrap() match
+        Some(d) -> jp_to_int(Ok(d), max)
+        None -> None
+
+    val plain = jp_strip_underscores(t)
+
+    if plain.is_none() then return None
+
+    val body = plain.unwrap()
+    var i: usize = 0
+
+    if i < body.len && (body.bytes[i] == u8('+') || body.bytes[i] == u8('-')) then i += 1
+    if i == body.len then return None
+
+    for j in i..<body.len
+        if !jp_digit(body.bytes[j]) then return None
+
+    parse_decimal(body) match
+        Ok(d) -> jp_to_int(Ok(d), max)
+        Err(_) -> None
+
+// `parse_bool`: blanks around; `true`, `false`, `yes`, `no` or a prefix of one, `on`, `off` (or
+// `of`), `1`, `0`; letters in either case.
+private jp_parse_bool(s: string) -> Option[bool]
+    val t = s.trim().to_lower()
+
+    if t.len == 0 then return None
+    if t == "1" then return Some(true)
+    if t == "0" then return Some(false)
+    if t == "on" then return Some(true)
+    if t == "off" || t == "of" then return Some(false)
+    if "true".starts_with(t) then return Some(true)
+    if "false".starts_with(t) then return Some(false)
+    if "yes".starts_with(t) then return Some(true)
+    if "no".starts_with(t) then return Some(false)
+
+    None
+
+// `.keyvalue()`: one object `{"id", "key", "value"}` per member, the id the object's offset within
+// its base plus the base's number times 10^10, as PostgreSQL makes it.
+private jp_keyvalue(cx: *JpCx, steps: Buf[JpStep], k: usize, jb: JpItem, found: Buf[JpItem], want: bool) -> JpRes
+    val ms = jb.v match
+        Obj(ms) -> ms
+        _ -> return jp_fail(cx, "sql_json_object_not_found", "jsonpath item method .keyvalue() can only be applied to an object")
+
+    val has_next = k + 1 < steps.len()
+    val id = (if jb.at < 0 then 0 else jb.at) + cx.base_id * 10000000000
+    var res = JpRes.RNotFound
+
+    for m in ms
+        res = JpRes.ROk
+
+        if !has_next && !want then break
+
+        val parts = buf[Member]()
+
+        parts.push(Member("id", Json.Int(id)))
+        parts.push(Member("key", Json.Str(m.key)))
+        parts.push(Member("value", m.value))
+
+        val saved = cx.base_id
+
+        cx.base_id = cx.next_id
+        cx.next_id += 1
+        res = jp_next(cx, steps, k + 1, JpItem(Json.Obj(parts), 0), found, want)
+        cx.base_id = saved
+
+        if jp_err(res) then return res
+        if res == JpRes.ROk && !want then break
+
+    res
+
+// ---- numbers and storage
+
+/** A decimal as the `Json` number the reader would make of its text. */
+private jp_json_of(d: Decimal) -> Json
+    if d.scale != 0 then return Json.Dec(d)
+
+    d.to_long() match
+        Some(n) -> Json.Int(n)
+        None -> Json.Big(d.to_text())
+
+// `numeric_out` of a number.
+private jp_numeric_text(v: Json) -> string = v match
+    Int(n) -> s"$n"
+    Big(t) -> t
+    Dec(d) -> d.to_text()
+    _ -> ""
+
+private jp_has_keyvalue(e: JpExpr) -> bool = e match
+    JpChain(base, steps) ->
+        if jp_has_keyvalue(*base) then return true
+
+        for s in steps
+            s match
+                JsMethod(m) -> if m == JmKeyvalue then return true
+                JsFilter(p) -> if jp_has_keyvalue(*p) then return true
+                JsIndex(subs) ->
+                    for sub in subs
+                        if jp_has_keyvalue(sub.from) then return true
+
+                        sub.to match
+                            Some(t) -> if jp_has_keyvalue(t) then return true
+                            None -> ()
+                _ -> ()
+
+        false
+    JpUnary(_, a) -> jp_has_keyvalue(*a)
+    JpBinary(_, l, r) -> jp_has_keyvalue(*l) || jp_has_keyvalue(*r)
+    JpCompare(_, l, r) -> jp_has_keyvalue(*l) || jp_has_keyvalue(*r)
+    JpAnd(l, r) -> jp_has_keyvalue(*l) || jp_has_keyvalue(*r)
+    JpOr(l, r) -> jp_has_keyvalue(*l) || jp_has_keyvalue(*r)
+    JpStartsWith(l, r) -> jp_has_keyvalue(*l) || jp_has_keyvalue(*r)
+    JpNot(a) -> jp_has_keyvalue(*a)
+    JpIsUnknown(a) -> jp_has_keyvalue(*a)
+    JpExists(a) -> jp_has_keyvalue(*a)
+    JpLikeRegex(a, _, _) -> jp_has_keyvalue(*a)
+    _ -> false
+
+// The members' values or the elements of a container, each with its storage offset when offsets
+// are tracked.
+private jp_children(cx: *JpCx, jb: JpItem) -> Buf[JpItem]
+    val out = buf[JpItem]()
+    val at = if cx.track then jb_child_offsets(jb.v, if jb.at < 0 then 0 else jb.at) else buf[long]()
+
+    jb.v match
+        Arr(items) ->
+            for i in 0..<items.len() do out.push(JpItem(items[i], if cx.track then at[i] else -1))
+        Obj(ms) ->
+            for i in 0..<ms.len() do out.push(JpItem(ms[i].value, if cx.track then at[i] else -1))
+        _ -> ()
+
+    out
+
+private jp_child(cx: *JpCx, jb: JpItem, i: usize) -> JpItem
+    val v = jb.v match
+        Arr(items) -> items[i]
+        Obj(ms) -> ms[i].value
+        _ -> jb.v
+
+    if !cx.track then return JpItem(v, -1)
+
+    JpItem(v, jb_child_offsets(jb.v, if jb.at < 0 then 0 else jb.at)[i])
+
+// ---- `jsonb`'s storage layout, for `.keyvalue()`'s ids
+//
+// A container is a 4-byte header and a 4-byte entry per element (two per member, keys first), then
+// the keys' bytes, then the values; a number (a `numeric` with its 4-byte length word) and a nested
+// container start at a multiple of four.
+
+private jb_align(at: long) -> long = (at + 3) / 4 * 4
+
+private jb_is_padded(v: Json) -> bool = v match
+    Null -> false
+    Bool(_) -> false
+    Str(_) -> false
+    _ -> true
+
+private jb_start(v: Json, at: long) -> long = if jb_is_padded(v) then jb_align(at) else at
+
+// Where `v`, starting at `start` (already aligned), ends.
+private jb_end(v: Json, start: long) -> long = v match
+    Null -> start
+    Bool(_) -> start
+    Str(s) -> start + long(s.len)
+    Arr(items) ->
+        var pos = start + 4 + 4 * long(items.len())
+
+        for x in items do pos = jb_end(x, jb_start(x, pos))
+
+        pos
+    Obj(ms) ->
+        var pos = start + 4 + 8 * long(ms.len())
+
+        for m in ms do pos += long(m.key.len)
+        for m in ms do pos = jb_end(m.value, jb_start(m.value, pos))
+
+        pos
+    _ -> start + jb_numeric_size(v.as_decimal().unwrap())
+
+private jb_child_offsets(c: Json, start: long) -> Buf[long]
+    val out = buf[long]()
+
+    c match
+        Arr(items) ->
+            var pos = start + 4 + 4 * long(items.len())
+
+            for x in items
+                val s = jb_start(x, pos)
+
+                out.push(s)
+                pos = jb_end(x, s)
+        Obj(ms) ->
+            var pos = start + 4 + 8 * long(ms.len())
+
+            for m in ms do pos += long(m.key.len)
+
+            for m in ms
+                val s = jb_start(m.value, pos)
+
+                out.push(s)
+                pos = jb_end(m.value, s)
+        _ -> ()
+
+    out
+
+private jb_floor4(e: long) -> long = if e >= 0 then e / 4 else -((-e + 3) / 4)
+
+// A `numeric`'s bytes: the length word, a 2-byte header (4 when the scale or weight is too large for
+// the short form), and 2 bytes per base-10000 digit between the first and last non-zero ones.
+private jb_numeric_size(d: Decimal) -> long
+    if d.is_zero() then return if d.scale <= 63 then 6 else 8
+
+    val e = long(d.digits.len) - long(d.scale) - 1
+    var j = d.digits.len - 1
+
+    while d.digits.bytes[j] == u8('0') do j -= 1
+
+    val lead = jb_floor4(e)
+    val tail = jb_floor4(e - long(j))
+    val short = d.scale <= 63 && lead >= -64 && lead <= 63
+
+    4 + (if short then 2 else 4) + 2 * (lead - tail + 1)

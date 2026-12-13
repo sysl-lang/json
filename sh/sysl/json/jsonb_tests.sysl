@@ -188,3 +188,69 @@ every_number_reads_as_the_decimal_as_decimal_answers()
     assert_eq(doc("99999999999999999999").as_decimal(), Some(dec("99999999999999999999")))
     assert_eq(doc("\"5\"").as_decimal(), None)
     assert_eq(Big("nope").as_decimal(), None)
+
+// ---- Decimal arithmetic, at `numeric`'s scales
+
+/** The text of an arithmetic result, or the error's name. */
+private ar(r: Result[Decimal, DecimalError]) -> string = r match
+    Ok(d) -> d.to_text()
+    Err(DecimalError.DivisionByZero) -> "division_by_zero"
+    Err(DecimalError.OutOfRange) -> "out_of_range"
+    Err(_) -> "syntax"
+
+@test
+decimal_add_and_sub_keep_the_larger_scale()
+    assert_eq(ar(dec("0.1").add(dec("0.20"))), "0.30")
+    assert_eq(ar(dec("1").sub(dec("1.000"))), "0.000")
+    assert_eq(ar(dec("-5").add(dec("2.5"))), "-2.5")
+    assert_eq(ar(dec("99999999999999999999").add(dec("1"))), "100000000000000000000")
+
+@test
+decimal_mul_adds_the_scales()
+    assert_eq(ar(dec("1.5").mul(dec("2"))), "3.0")
+    assert_eq(ar(dec("0.01").mul(dec("0.01"))), "0.0001")
+    assert_eq(ar(dec("-2").mul(dec("0"))), "0")
+
+@test
+decimal_div_uses_select_div_scale()
+    assert_eq(ar(dec("1").div(dec("3"))), "0.33333333333333333333")
+    assert_eq(ar(dec("2").div(dec("3"))), "0.66666666666666666667")
+    assert_eq(ar(dec("-2").div(dec("3"))), "-0.66666666666666666667")
+    assert_eq(ar(dec("10").div(dec("4"))), "2.5000000000000000")
+    assert_eq(ar(dec("1").div(dec("0.003"))), "333.3333333333333333")
+    assert_eq(ar(dec("1.000000000000000000000000").div(dec("7"))), "0.142857142857142857142857")
+    assert_eq(ar(dec("0").div(dec("5"))), "0.00000000000000000000")
+
+@test
+decimal_rem_takes_the_dividends_sign()
+    assert_eq(ar(dec("7").rem(dec("3"))), "1")
+    assert_eq(ar(dec("-7").rem(dec("3"))), "-1")
+    assert_eq(ar(dec("7").rem(dec("-3"))), "1")
+    assert_eq(ar(dec("7.5").rem(dec("2"))), "1.5")
+
+@test
+decimal_division_by_zero()
+    assert_eq(ar(dec("1").div(dec("0.00"))), "division_by_zero")
+    assert_eq(ar(dec("1").rem(dec("0"))), "division_by_zero")
+
+@test
+decimal_arithmetic_past_numerics_range()
+    assert_eq(ar(dec("1e131071").mul(dec("10"))), "out_of_range")
+    assert_eq(ar(dec("0.1e-16382").mul(dec("0.1"))), "out_of_range")
+
+@test
+decimal_rounding()
+    assert_eq(ar(dec("2.5").round(0)), "3")
+    assert_eq(ar(dec("-2.5").round(0)), "-3")
+    assert_eq(ar(dec("2.449").round(1)), "2.4")
+    assert_eq(ar(dec("1234.5678").round(-2)), "1200")
+    assert_eq(ar(dec("1250").round(-2)), "1300")
+    assert_eq(ar(dec("1.5").round(3)), "1.500")
+    assert_eq(ar(dec("0").round(2)), "0.00")
+    assert_eq(ar(dec("-1.9").trunc(0)), "-1")
+    assert_eq(ar(dec("-1.1").floor()), "-2")
+    assert_eq(ar(dec("1.1").floor()), "1")
+    assert_eq(ar(dec("-1.9").ceil()), "-1")
+    assert_eq(ar(dec("1.1").ceil()), "2")
+    assert_eq(ar(dec("3").ceil()), "3")
+    assert_eq(dec("-1.50").abs().to_text(), "1.50")

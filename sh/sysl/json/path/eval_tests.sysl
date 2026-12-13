@@ -1,0 +1,1078 @@
+module sh.sysl.json.path
+@tests
+
+import sh.sysl.json.{Json, Member, decimal_of_long, jsonb_of, jsonb_text, parse}
+import sh.sysl.parsing.source_of
+import sysl.buf.{Buf, buf}
+import sysl.text.{StrBuilder, from_utf8_lossy, str_builder}
+
+// The evaluator against PostgreSQL 17: every single-line case of its `jsonb_jsonpath` regression
+// output, vendored in `tests/jsonpath/`, then each feature and each error by hand, then random paths
+// against a small reference evaluator written here.
+
+private doc(text: string) -> Json = parse(source_of("t.json", text)).unwrap()
+
+private args(silent: bool) -> JsonPathArgs = json_path_args().with_silent(silent)
+
+private render(r: Result[Buf[Json], JsonPathError]) -> string = r match
+    Ok(items) ->
+        var sb = str_builder()
+
+        for i in 0..<items.len()
+            if i > 0 then sb.push(" | ")
+
+            sb.push(jsonb_text(items[i]))
+
+        sb.finish()
+    Err(e) -> s"ERROR: ${e.message}"
+
+private tri(r: Result[Option[bool], JsonPathError]) -> string = r match
+    Ok(Some(b)) -> if b then "t" else "f"
+    Ok(None) -> "null"
+    Err(e) -> s"ERROR: ${e.message}"
+
+/** `jsonb_path_query(d, p)`, its items joined with ` | `, or the error. */
+private q(d: string, p: string) -> string = render(json_path_query(parse_json_path(p).unwrap(), doc(d), args(false)))
+
+/** The same, silent. */
+private qs(d: string, p: string) -> string = render(json_path_query(parse_json_path(p).unwrap(), doc(d), args(true)))
+
+/** The same with variables. */
+private qv(d: string, p: string, vars: string) -> string =
+    render(json_path_query(parse_json_path(p).unwrap(), doc(d), json_path_args().with_vars(doc(vars))))
+
+private ex(d: string, p: string, silent: bool) -> string = tri(json_path_exists(parse_json_path(p).unwrap(), doc(d), args(silent)))
+
+private mt(d: string, p: string, silent: bool) -> string = tri(json_path_match(parse_json_path(p).unwrap(), doc(d), args(silent)))
+
+/** The reason of the error `jsonb_path_query(d, p)` raises, or "ok". */
+private why(d: string, p: string) -> string = json_path_query(parse_json_path(p).unwrap(), doc(d), args(false)) match
+    Ok(_) -> "ok"
+    Err(e) -> e.reason
+
+// ---- PostgreSQL 17's regression results
+
+private ev_lines() -> Buf[string]
+    val text = from_utf8_lossy(embed("../../../../tests/jsonpath/jsonb_jsonpath.out"))
+    val lines = buf[string]()
+    var at: usize = 0
+
+    while at < text.len
+        val end = text.index_of_byte_from(10, at) match
+            Some(e) -> e
+            None -> text.len
+
+        lines.push(text.slice(at, end))
+        at = end + 1
+
+    lines
+
+/** One call read from a `select` line. */
+private struct PgCall
+    fn: string
+    lits: Buf[string]
+    vars: Option[string]
+    silent: Option[bool]
+
+private struct PgScan
+    s: string
+    i: usize
+
+    blanks(*self)
+        while self.i < self.s.len && (self.s.bytes[self.i] == u8(' ') || self.s.bytes[self.i] == u8('\t') || self.s.bytes[self.i] == 10)
+            self.i += 1
+
+    eat(*self, t: string) -> bool
+        self.blanks()
+
+        if self.s.slice(self.i, self.s.len).starts_with(t)
+            self.i += t.len
+            return true
+
+        false
+
+    literal(*self) -> Option[string]
+        self.blanks()
+
+        if self.i >= self.s.len || self.s.bytes[self.i] != u8('\'') then return None
+
+        self.i += 1
+
+        var sb = str_builder()
+
+        while self.i < self.s.len
+            if self.s.bytes[self.i] == u8('\'')
+                if self.i + 1 < self.s.len && self.s.bytes[self.i + 1] == u8('\'')
+                    sb.push("'")
+                    self.i += 2
+                    continue
+
+                self.i += 1
+                return Some(sb.finish())
+
+            sb.push(self.s.slice(self.i, self.i + 1))
+            self.i += 1
+
+        None
+
+    word(*self) -> string
+        self.blanks()
+
+        val at = self.i
+
+        while self.i < self.s.len && (self.s.bytes[self.i] == u8('_') || (self.s.bytes[self.i] >= u8('a') && self.s.bytes[self.i] <= u8('z')))
+            self.i += 1
+
+        self.s.slice(at, self.i)
+
+    /** Whether only `;` and an optional `--` comment remain. */
+    ends(*self) -> bool
+        if !self.eat(";") then return false
+
+        self.blanks()
+
+        self.i == self.s.len || self.s.slice(self.i, self.s.len).starts_with("--")
+
+private pg_call(line: string) -> Option[PgCall]
+    var sc = PgScan(line, 7)
+    val lits = buf[string]()
+
+    sc.eat("* from ")
+
+    if sc.eat("jsonb ") || sc.s.bytes[sc.i] == u8('\'')
+        lits.push(sc.literal()?)
+        sc.eat("::jsonb")
+
+        val op = if sc.eat("@?") then "@?" elif sc.eat("@@") then "@@" else return None
+
+        lits.push(sc.literal()?)
+
+        return if sc.ends() then Some(PgCall(op, lits, None, None)) else None
+
+    var name = sc.word()
+
+    if !name.starts_with("jsonb_path_") || !sc.eat("(") then return None
+    if name.ends_with("_tz") then name = name.slice(0, name.len - 3)
+
+    var vars: Option[string] = None
+    var silent: Option[bool] = None
+
+    loop
+        sc.blanks()
+
+        if sc.i < sc.s.len && sc.s.bytes[sc.i] == u8('\'')
+            lits.push(sc.literal()?)
+        else
+            val key = sc.word()
+
+            if !sc.eat("=>") then return None
+
+            if key == "vars" then vars = Some(sc.literal()?)
+            elif key == "silent"
+                val v = sc.word()
+
+                silent = Some(v == "true")
+            else return None
+
+        if sc.eat(")") then break
+        if !sc.eat(",") then return None
+
+    if lits.len() == 3 then vars = Some(lits[2])
+
+    if sc.ends() then Some(PgCall(name.slice(11, name.len), lits, vars, silent)) else None
+
+private ev_is_datetime(p: string) -> bool =
+    p.contains("datetime(") || p.contains(".date(") || p.contains(".time(") || p.contains(".time_tz(") || p.contains(".timestamp(") || p.contains(".timestamp_tz(")
+
+/** What the call answers, as `psql` prints it: one string a row, or `ERROR: message`. */
+private pg_run(c: PgCall) -> Buf[string]
+    val rows = buf[string]()
+    val path = parse_json_path(c.lits[1]) match
+        Ok(p) -> p
+        Err(e) ->
+            rows.push(s"ERROR: path: ${e.message}")
+            return rows
+
+    val silent = if c.fn == "@?" || c.fn == "@@" then true else c.silent.unwrap_or(false)
+    val vars = c.vars match
+        Some(v) -> doc(v)
+        None -> json_path_args().vars
+    val a = JsonPathArgs(vars, silent)
+    val d = doc(c.lits[0])
+
+    if c.fn == "@?" || c.fn == "exists" || c.fn == "@@" || c.fn == "match"
+        val r = if c.fn == "@?" || c.fn == "exists" then json_path_exists(path, d, a) else json_path_match(path, d, a)
+
+        rows.push(r match
+            Ok(Some(b)) -> if b then "t" else "f"
+            Ok(None) -> ""
+            Err(e) -> s"ERROR: ${e.message}")
+        return rows
+
+    json_path_query(path, d, a) match
+        Ok(items) ->
+            if c.fn == "query"
+                for it in items do rows.push(jsonb_text(it))
+            elif c.fn == "query_array"
+                rows.push(jsonb_text(Json.Arr(items)))
+            else
+                rows.push(if items.len() == 0 then "" else jsonb_text(items[0]))
+        Err(e) -> rows.push(s"ERROR: ${e.message}")
+
+    rows
+
+/** What `psql` printed after the `select` at `i`. */
+private pg_expected(lines: Buf[string], i: usize) -> Buf[string]
+    val rows = buf[string]()
+
+    if lines[i + 1].starts_with("ERROR:")
+        rows.push(s"ERROR: ${lines[i + 1].slice(8, lines[i + 1].len)}")
+        return rows
+
+    var j = i + 3
+
+    while !(lines[j].starts_with("(") && lines[j].contains(" row"))
+        rows.push(lines[j].trim())
+        j += 1
+
+    rows
+
+private same_rows(a: Buf[string], b: Buf[string]) -> bool
+    if a.len() != b.len() then return false
+
+    for i in 0..<a.len()
+        if a[i] != b[i] then return false
+
+    true
+
+@test
+postgresql_17_jsonb_jsonpath_regression_cases_evaluate_as_postgresql_does()
+    val lines = ev_lines()
+    var matched = 0
+    var path_refused = 0
+    var datetime = 0
+    var multi_line = 0
+    var not_a_call = 0
+    var failed = 0
+
+    for i in 0..<lines.len()
+        val line = lines[i]
+
+        if !line.starts_with("select") && !line.starts_with("SELECT") then continue
+
+        val trimmed = line.trim()
+
+        if !trimmed.ends_with(";") && !line.contains("; --")
+            var j = i
+            var dt = false
+
+            loop
+                if lines[j].contains("datetime") || ev_is_datetime(lines[j]) then dt = true
+                if lines[j].trim().ends_with(";") then break
+
+                j += 1
+
+            if dt then datetime += 1 else multi_line += 1
+
+            continue
+
+        val call = pg_call(line)
+
+        if call.is_none()
+            // `to_char` checks the datetime template cache; the other is a datetime cast to `jsonpath`.
+            if line.contains("datetime") || line.contains("to_char(") then datetime += 1 else not_a_call += 1
+
+            continue
+
+        val c = call.unwrap()
+
+        if ev_is_datetime(c.lits[1])
+            datetime += 1
+            continue
+
+        val want = pg_expected(lines, i)
+        val got = pg_run(c)
+
+        if got.len() == 1 && got[0].starts_with("ERROR: path: ")
+            assert(want.len() == 1 && want[0].starts_with("ERROR:"), s"line ${i + 1}: the path is refused and PostgreSQL runs it")
+            path_refused += 1
+        elif same_rows(got, want)
+            matched += 1
+        else
+            failed += 1
+
+            if failed <= 40 then println(s"line ${i + 1}: ${line}\n  want: ${want.join(" | ")}\n  got:  ${got.join(" | ")}")
+
+    println(s"matched $matched, path refused $path_refused, datetime $datetime, multi-line $multi_line, not a call $not_a_call, failed $failed")
+    assert_eq(failed, 0)
+    assert_eq(matched, 526)
+    assert_eq(path_refused, 0)
+    assert_eq(not_a_call, 0)
+    // The `x && y`, `x || y` and string-comparison tables, checked row by row in the next test.
+    assert_eq(multi_line, 3)
+    // The datetime methods, which this evaluator does not run.
+    assert_eq(datetime, 289)
+
+/** The cells of a `psql` table row. */
+private cells(row: string) -> Buf[string]
+    val out = buf[string]()
+
+    for c in row.split("|") do out.push(c.trim())
+
+    out
+
+/** The index of the first line from `from` that starts with `prefix`. */
+private find_line(lines: Buf[string], from: usize, prefix: string) -> usize
+    var i = from
+
+    while !lines[i].starts_with(prefix) do i += 1
+
+    i
+
+// The three multi-line statements that build a table rather than call one function: the
+// three-valued `&&` and `||` over `$x` and `$y`, and the string comparisons over every pair.
+@test
+postgresql_17_jsonb_jsonpath_table_cases_evaluate_as_postgresql_does()
+    val lines = ev_lines()
+    var rows = 0
+    var at: usize = 0
+
+    for _ in 0..<2
+        var first = at
+
+        while lines[first] != "select" do first += 1
+
+        val end = find_line(lines, first, "--------")
+        var sb = str_builder()
+
+        for j in first..<end do sb.push(lines[j] + "\n")
+
+        val text = sb.finish()
+        var sc = PgScan(text, text.index_of("jsonb_path_query(").unwrap() + 17)
+        val d = sc.literal().unwrap()
+
+        assert(sc.eat(","))
+
+        val p = parse_json_path(sc.literal().unwrap()).unwrap()
+        var j = end + 1
+
+        while !lines[j].starts_with("(")
+            val c = cells(lines[j])
+            val vars = doc(s"{\"x\": ${c[0]}, \"y\": ${c[1]}}")
+
+            assert_eq(render(json_path_query(p, doc(d), json_path_args().with_vars(vars))), c[2], lines[j])
+            rows += 1
+            j += 1
+
+        at = j
+
+    val head = find_line(lines, at, "ORDER BY s1.num, s2.num;") + 3
+    val ops = ["<", "<=", "==", ">=", ">"]
+    var j = head
+
+    while !lines[j].starts_with("(")
+        val c = cells(lines[j])
+
+        for k in 0..<5
+            val p = parse_json_path("$.s " + ops[k] + " $s").unwrap()
+            val got = json_path_query_first(p, doc(c[0]), json_path_args().with_vars(doc(c[1]))).unwrap()
+
+            assert_eq(jsonb_text(got.unwrap()), c[k + 2], lines[j])
+
+        rows += 1
+        j += 1
+
+    assert_eq(rows, 162)
+
+// ---- accessors
+
+@test
+member_accessor_finds_a_key()
+    assert_eq(q("{\"a\": 12}", "$.a"), "12")
+    assert_eq(q("{\"a\": {\"b\": [1, 2]}}", "$.a.b"), "[1, 2]")
+    assert_eq(q("{\"a b\": 1}", "$.\"a b\""), "1")
+
+@test
+a_missing_key_is_nothing_in_lax_and_an_error_in_strict()
+    assert_eq(q("{\"a\": 1}", "$.b"), "")
+    assert_eq(q("{\"a\": 1}", "strict $.b"), "ERROR: JSON object does not contain key \"b\"")
+    assert_eq(why("{\"a\": 1}", "strict $.b"), "sql_json_member_not_found")
+    assert_eq(qs("{\"a\": 1}", "strict $.b"), "")
+
+@test
+member_accessor_on_a_scalar()
+    assert_eq(q("1", "lax $.a"), "")
+    assert_eq(q("1", "strict $.a"), "ERROR: jsonpath member accessor can only be applied to an object")
+    assert_eq(why("1", "strict $.a"), "sql_json_member_not_found")
+
+@test
+member_accessor_unwraps_one_level_in_lax()
+    assert_eq(q("[{\"a\": 1}, {\"a\": 2}, 3]", "$.a"), "1 | 2")
+    assert_eq(q("[[{\"a\": 1}]]", "$.a"), "")
+    assert_eq(q("[{\"a\": 1}]", "strict $.a"), "ERROR: jsonpath member accessor can only be applied to an object")
+
+@test
+wildcard_member_accessor()
+    assert_eq(q("{\"b\": 2, \"a\": 1, \"aa\": 3}", "$.*"), "1 | 2 | 3")
+    assert_eq(q("{}", "$.*"), "")
+    assert_eq(q("[{\"a\": 1}, {\"b\": 2}]", "$.*"), "1 | 2")
+    assert_eq(q("1", "strict $.*"), "ERROR: jsonpath wildcard member accessor can only be applied to an object")
+    assert_eq(why("1", "strict $.*"), "sql_json_object_not_found")
+    assert_eq(q("1", "lax $.*"), "")
+
+@test
+wildcard_array_accessor()
+    assert_eq(q("[1, [2], {}]", "$[*]"), "1 | [2] | {}")
+    assert_eq(q("[]", "$[*]"), "")
+    assert_eq(q("1", "lax $[*]"), "1")
+    assert_eq(q("1", "strict $[*]"), "ERROR: jsonpath wildcard array accessor can only be applied to an array")
+    assert_eq(why("1", "strict $[*]"), "sql_json_array_not_found")
+
+@test
+subscripts_and_ranges()
+    assert_eq(q("[10, 11, 12, 13]", "$[1]"), "11")
+    assert_eq(q("[10, 11, 12, 13]", "$[1 to 2]"), "11 | 12")
+    assert_eq(q("[10, 11, 12, 13]", "$[3, 0, 1 to 2]"), "13 | 10 | 11 | 12")
+    assert_eq(q("[10, 11, 12, 13]", "$[1.9]"), "11")
+    assert_eq(q("[10, 11, 12, 13]", "$[-0.9]"), "10")
+    assert_eq(q("[10, 11, 12, 13]", "$[$.size() - 3]"), "11")
+
+@test
+last_names_the_last_element()
+    assert_eq(q("[1, 2, 3]", "$[last]"), "3")
+    assert_eq(q("[1, 2, 3]", "$[last - 1 to last]"), "2 | 3")
+    assert_eq(q("[1, [2, 3]]", "$[last][last]"), "3")
+    assert_eq(q("1", "lax $[last]"), "1")
+
+@test
+last_on_an_empty_array()
+    assert_eq(q("[]", "$[last]"), "")
+    assert_eq(q("[]", "strict $[last]"), "ERROR: jsonpath array subscript is out of bounds")
+
+@test
+subscripts_out_of_bounds()
+    assert_eq(q("[1, 2]", "$[5]"), "")
+    assert_eq(q("[1, 2]", "$[1 to 5]"), "2")
+    assert_eq(q("[1, 2]", "$[1 to 0]"), "")
+    assert_eq(q("[1, 2]", "strict $[5]"), "ERROR: jsonpath array subscript is out of bounds")
+    assert_eq(q("[1, 2]", "strict $[1 to 0]"), "ERROR: jsonpath array subscript is out of bounds")
+    assert_eq(q("[1, 2]", "strict $[-1]"), "ERROR: jsonpath array subscript is out of bounds")
+    assert_eq(why("[1, 2]", "strict $[5]"), "invalid_sql_json_subscript")
+    assert_eq(qs("[1, 2]", "strict $[5]"), "")
+
+@test
+a_subscript_must_be_one_number_in_range()
+    assert_eq(q("[1]", "$[\"a\"]"), "ERROR: jsonpath array subscript is not a single numeric value")
+    assert_eq(q("[0]", "$[$[*]]"), "0")
+    assert_eq(q("[1, 2]", "$[$[*]]"), "ERROR: jsonpath array subscript is not a single numeric value")
+    assert_eq(q("[1]", "$[2147483648]"), "ERROR: jsonpath array subscript is out of integer range")
+    assert_eq(why("[1]", "$[2147483648]"), "invalid_sql_json_subscript")
+    assert_eq(q("[1]", "lax $[2147483647]"), "")
+
+@test
+array_accessor_on_a_scalar()
+    assert_eq(q("1", "lax $[0]"), "1")
+    assert_eq(q("1", "lax $[1]"), "")
+    assert_eq(q("1", "strict $[0]"), "ERROR: jsonpath array accessor can only be applied to an array")
+    assert_eq(why("1", "strict $[0]"), "sql_json_array_not_found")
+
+@test
+descendants_at_every_level()
+    assert_eq(q("{\"a\": [1, {\"b\": 2}]}", "$.**"), "{\"a\": [1, {\"b\": 2}]} | [1, {\"b\": 2}] | 1 | {\"b\": 2} | 2")
+    assert_eq(q("{\"a\": [1, {\"b\": 2}]}", "$.**{0}"), "{\"a\": [1, {\"b\": 2}]}")
+    assert_eq(q("{\"a\": [1, {\"b\": 2}]}", "$.**{2}"), "1 | {\"b\": 2}")
+    assert_eq(q("{\"a\": [1, {\"b\": 2}]}", "$.**{2 to last}"), "1 | {\"b\": 2} | 2")
+    assert_eq(q("{\"a\": [1, {\"b\": 2}]}", "$.**{last}"), "1 | 2")
+    assert_eq(q("{\"a\": [1, {\"b\": 2}]}", "$.**{3 to 2}"), "")
+    assert_eq(q("{\"a\": [1, {\"b\": 2}]}", "$.**.b"), "2 | 2")
+
+@test
+descendants_ignore_structural_errors_even_in_strict()
+    assert_eq(q("{\"a\": [1, {\"b\": 2}]}", "strict $.**.b"), "2")
+    assert_eq(q("[1, [2]]", "strict $.**[0]"), "1 | 2")
+    assert_eq(q("{\"a\": [{\"b\": 2}]}", "strict $.**.b"), "2")
+    assert_eq(q("{\"a\": [{\"b\": 2}]}", "lax $.**.b"), "2 | 2")
+
+// ---- filters and three-valued logic
+
+@test
+filters_keep_the_items_the_predicate_is_true_for()
+    assert_eq(q("[1, 5, 10]", "$[*] ? (@ > 4)"), "5 | 10")
+    assert_eq(q("[1, 5, 10]", "$ ? (@ > 4)"), "5 | 10")
+    assert_eq(q("[1, 5, 10]", "strict $ ? (@[*] > 4)"), "[1, 5, 10]")
+    assert_eq(q("[{\"a\": 1}, {\"a\": 2}]", "$[*] ? (@.a == 2).a"), "2")
+
+@test
+a_filter_drops_unknown()
+    assert_eq(q("[1, \"a\", null]", "$[*] ? (@ > 0)"), "1")
+    assert_eq(q("[1, \"a\", null]", "$[*] ? ((@ > 0) is unknown)"), "\"a\"")
+    assert_eq(q("[1, \"a\", null]", "$[*] ? (!(@ > 0))"), "null")
+
+@test
+and_or_not_over_three_values()
+    assert_eq(q("1", "$ ? (@ == 1 && @ == \"a\")"), "")
+    assert_eq(q("1", "($ == 1 && $ == \"a\") is unknown"), "true")
+    assert_eq(q("1", "$ == 2 && $ == \"a\""), "false")
+    assert_eq(q("1", "$ == 1 || $ == \"a\""), "true")
+    assert_eq(q("1", "$ == 2 || $ == \"a\""), "null")
+    assert_eq(q("1", "!($ == \"a\")"), "null")
+    assert_eq(q("1", "!($ == 1)"), "false")
+
+@test
+lax_and_strict_predicates_over_sequences()
+    assert_eq(q("[1, \"a\", 3]", "lax $[*] > 2"), "true")
+    assert_eq(q("[1, \"a\", 3]", "strict $[*] > 2"), "null")
+    assert_eq(q("[1, 2, 3]", "strict $[*] > 2"), "true")
+    assert_eq(q("[1, 2]", "strict $[*] > 2"), "false")
+
+@test
+an_error_in_a_predicate_is_unknown()
+    assert_eq(q("{\"a\": 1}", "strict $ ? (@.b == 1)"), "")
+    assert_eq(q("{\"a\": 1}", "strict ($.b == 1) is unknown"), "true")
+    assert_eq(q("[0]", "$ ? (1 / @ > 0)"), "")
+    assert_eq(q("[0]", "(1 / $[0] > 0) is unknown"), "true")
+
+@test
+exists_predicate()
+    assert_eq(q("{\"a\": 1}", "exists ($.a)"), "true")
+    assert_eq(q("{\"a\": 1}", "exists ($.b)"), "false")
+    assert_eq(q("{\"a\": 1}", "strict exists ($.b)"), "null")
+    assert_eq(q("[{\"a\": 1}, {\"b\": 2}]", "$[*] ? (exists (@.b))"), "{\"b\": 2}")
+
+@test
+starts_with_predicate()
+    assert_eq(q("[\"abc\", \"bcd\", 1, null]", "$[*] ? (@ starts with \"ab\")"), "\"abc\"")
+    assert_eq(q("[\"abc\", 1]", "$[*] ? ((@ starts with \"a\") is unknown)"), "1")
+    assert_eq(qv("[\"abc\", \"bcd\"]", "$[*] ? (@ starts with $p)", "{\"p\": \"b\"}"), "\"bcd\"")
+    assert_eq(qv("[\"abc\"]", "$[*] ? ((@ starts with $p) is unknown)", "{\"p\": 1}"), "\"abc\"")
+    assert_eq(q("\"\"", "$ starts with \"\""), "true")
+
+@test
+like_regex_predicate()
+    assert_eq(q("[\"abc\", \"ABC\", \"xbc\", 1]", "$[*] ? (@ like_regex \"^a\")"), "\"abc\"")
+    assert_eq(q("[\"abc\", \"ABC\", \"xbc\"]", "$[*] ? (@ like_regex \"^a\" flag \"i\")"), "\"abc\" | \"ABC\"")
+    assert_eq(q("[\"a.c\", \"abc\"]", "$[*] ? (@ like_regex \"a.c\" flag \"q\")"), "\"a.c\"")
+    assert_eq(q("[\"a\\nb\"]", "$[*] ? (@ like_regex \"a.b\")"), "")
+    assert_eq(q("[\"a\\nb\"]", "$[*] ? (@ like_regex \"a.b\" flag \"s\")"), "\"a\\nb\"")
+    assert_eq(q("[1]", "($[0] like_regex \"1\") is unknown"), "true")
+
+// ---- comparisons
+
+@test
+comparisons_across_kinds()
+    assert_eq(q("1", "$ == \"1\""), "null")
+    assert_eq(q("1", "$ != \"1\""), "null")
+    assert_eq(q("1", "$ == null"), "false")
+    assert_eq(q("1", "$ != null"), "true")
+    assert_eq(q("null", "$ == null"), "true")
+    assert_eq(q("null", "$ < null"), "false")
+    assert_eq(q("[1]", "strict $ == $"), "null")
+    assert_eq(q("{}", "$ == $"), "null")
+    assert_eq(q("true", "$ > false"), "true")
+
+@test
+numbers_compare_by_value_whatever_their_scale()
+    assert_eq(q("1.0", "$ == 1"), "true")
+    assert_eq(q("1.000000000000000000001", "$ > 1"), "true")
+    assert_eq(q("123456789012345678901234567890", "$ > 123456789012345678901234567889"), "true")
+    assert_eq(q("-0.0", "$ == 0"), "true")
+
+@test
+strings_compare_by_code_point()
+    assert_eq(q("\"a\"", "$ < \"b\""), "true")
+    assert_eq(q("\"B\"", "$ < \"a\""), "true")
+    assert_eq(q("\"ab\"", "$ > \"a\""), "true")
+    assert_eq(q("\"\\u00e9\"", "$ > \"z\""), "true")
+    assert_eq(q("\"a\"", "$ <> \"a\""), "false")
+
+// ---- arithmetic
+
+@test
+arithmetic_is_exact()
+    assert_eq(q("0.1", "$ + 0.2"), "0.3")
+    assert_eq(q("1.5", "$ * 2"), "3.0")
+    assert_eq(q("7", "$ % 3"), "1")
+    assert_eq(q("-7", "$ % 3"), "-1")
+    assert_eq(q("7.5", "$ % 2"), "1.5")
+    assert_eq(q("1", "$ - 3"), "-2")
+    assert_eq(q("99999999999999999999", "$ + 1"), "100000000000000000000")
+
+@test
+division_picks_postgresqls_scale()
+    assert_eq(q("1", "$ / 3"), "0.33333333333333333333")
+    assert_eq(q("10", "$ / 4"), "2.5000000000000000")
+    assert_eq(q("2", "$ / 3"), "0.66666666666666666667")
+    assert_eq(q("1", "$ / 0.003"), "333.3333333333333333")
+    assert_eq(q("12345678901234567890", "$ / 3"), "4115226300411522630")
+
+@test
+division_by_zero()
+    assert_eq(q("1", "$ / 0"), "ERROR: division by zero")
+    assert_eq(q("1", "$ % 0"), "ERROR: division by zero")
+    assert_eq(why("1", "$ / 0"), "division_by_zero")
+    assert_eq(qs("1", "$ / 0"), "")
+
+@test
+overflow_is_numeric_value_out_of_range()
+    val big = s"1e131071"
+
+    assert_eq(why("1", s"$big * 10"), "numeric_value_out_of_range")
+    assert_eq(q("1", s"$big * 10"), "ERROR: value overflows numeric format")
+
+@test
+operands_must_be_single_numbers()
+    assert_eq(q("[1, 2]", "$[*] + 1"), "ERROR: left operand of jsonpath operator + is not a single numeric value")
+    assert_eq(q("[1, 2]", "1 * $[*]"), "ERROR: right operand of jsonpath operator * is not a single numeric value")
+    assert_eq(q("\"a\"", "$ - 1"), "ERROR: left operand of jsonpath operator - is not a single numeric value")
+    assert_eq(why("\"a\"", "$ - 1"), "singleton_sql_json_item_required")
+    assert_eq(q("[2]", "lax $ * 3"), "6")
+    assert_eq(q("[2]", "strict $ * 3"), "ERROR: left operand of jsonpath operator * is not a single numeric value")
+
+@test
+unary_operators_map_over_sequences()
+    assert_eq(q("[1, -2]", "-$[*]"), "-1 | 2")
+    assert_eq(q("[1, -2]", "+$[*]"), "1 | -2")
+    assert_eq(q("[1, \"a\"]", "-$[*]"), "ERROR: operand of unary jsonpath operator - is not a numeric value")
+    assert_eq(why("[\"a\"]", "-$[*]"), "sql_json_number_not_found")
+    assert_eq(ex("[1, \"a\"]", "-$[*]", false), "t")
+
+// ---- variables
+
+@test
+variables_are_read_from_vars()
+    assert_eq(qv("[1, 5, 9]", "$[*] ? (@ > $min && @ < $max)", "{\"min\": 2, \"max\": 8}"), "5")
+    assert_eq(qv("{}", "$x.a[1]", "{\"x\": {\"a\": [1, 2]}}"), "2")
+    assert_eq(qv("{}", "$\"a b\"", "{\"a b\": true}"), "true")
+
+@test
+an_undefined_variable_is_a_hard_error()
+    assert_eq(q("{}", "$x"), "ERROR: could not find jsonpath variable \"x\"")
+    assert_eq(qs("{}", "$x"), "ERROR: could not find jsonpath variable \"x\"")
+    assert_eq(why("{}", "$ ? (@ == $x)"), "undefined_object")
+
+@test
+vars_must_be_an_object()
+    val r = json_path_query(parse_json_path("$").unwrap(), doc("1"), JsonPathArgs(doc("[1]"), true))
+
+    assert_eq(render(r), "ERROR: \"vars\" argument is not an object")
+    assert_eq(r.unwrap_err().reason, "invalid_parameter_value")
+    assert_eq(r.unwrap_err().sqlstate(), "22023")
+
+// ---- item methods
+
+@test
+type_method()
+    assert_eq(q("[null, true, 1, 1.5, \"s\", [], {}]", "$[*].type()"), "\"null\" | \"boolean\" | \"number\" | \"number\" | \"string\" | \"array\" | \"object\"")
+    assert_eq(q("[1]", "$.type()"), "\"array\"")
+    assert_eq(q("1", "($ > 0).type()"), "\"boolean\"")
+
+@test
+size_method()
+    assert_eq(q("[1, 2, 3]", "$.size()"), "3")
+    assert_eq(q("[]", "$.size()"), "0")
+    assert_eq(q("{}", "lax $.size()"), "1")
+    assert_eq(q("{}", "strict $.size()"), "ERROR: jsonpath item method .size() can only be applied to an array")
+    assert_eq(why("1", "strict $.size()"), "sql_json_array_not_found")
+
+@test
+abs_floor_ceiling()
+    assert_eq(q("[-1.5, 2.5, 0]", "$[*].abs()"), "1.5 | 2.5 | 0")
+    assert_eq(q("[-1.5, 2.5, 3]", "$[*].floor()"), "-2 | 2 | 3")
+    assert_eq(q("[-1.5, 2.5, 3]", "$[*].ceiling()"), "-1 | 3 | 3")
+    assert_eq(q("\"1\"", "$.abs()"), "ERROR: jsonpath item method .abs() can only be applied to a numeric value")
+    assert_eq(why("null", "$.floor()"), "non_numeric_sql_json_item")
+    assert_eq(q("[[1.5]]", "lax $.floor()"), "ERROR: jsonpath item method .floor() can only be applied to a numeric value")
+
+@test
+double_method()
+    assert_eq(q("1.5", "$.double()"), "1.5")
+    assert_eq(q("\"1.23456789012345678\"", "$.double()"), "1.23456789012346")
+    assert_eq(q("\"  1e20 \"", "$.double()"), "100000000000000000000")
+    assert_eq(q("\"1e-7\"", "$.double()"), "0.0000001")
+    assert_eq(q("\"nan\"", "$.double()"), "ERROR: NaN or Infinity is not allowed for jsonpath item method .double()")
+    assert_eq(q("\"1e400\"", "$.double()"), "ERROR: argument \"1e400\" of jsonpath item method .double() is invalid for type double precision")
+    assert_eq(q("\"1e-400\"", "$.double()"), "ERROR: argument \"1e-400\" of jsonpath item method .double() is invalid for type double precision")
+    assert_eq(q("\"x\"", "$.double()"), "ERROR: argument \"x\" of jsonpath item method .double() is invalid for type double precision")
+    assert_eq(q("true", "$.double()"), "ERROR: jsonpath item method .double() can only be applied to a string or numeric value")
+    assert_eq(q("1e400", "$.double()"), "ERROR: argument \"1" + "0".repeat(400) + "\" of jsonpath item method .double() is invalid for type double precision")
+
+@test
+bigint_and_integer_methods()
+    assert_eq(q("[1.5, -1.5, \"12\", \"0x1F\", \"1_000\"]", "$[*].integer()"), "2 | -2 | 12 | 31 | 1000")
+    assert_eq(q("\"1.5\"", "$.integer()"), "ERROR: argument \"1.5\" of jsonpath item method .integer() is invalid for type integer")
+    assert_eq(q("2147483648", "$.integer()"), "ERROR: argument \"2147483648\" of jsonpath item method .integer() is invalid for type integer")
+    assert_eq(q("2147483647.4", "$.integer()"), "2147483647")
+    assert_eq(q("2147483648", "$.bigint()"), "2147483648")
+    assert_eq(q("9223372036854775808", "$.bigint()"), "ERROR: argument \"9223372036854775808\" of jsonpath item method .bigint() is invalid for type bigint")
+    assert_eq(q("\"-9223372036854775808\"", "$.bigint()"), "-9223372036854775808")
+    assert_eq(q("null", "$.bigint()"), "ERROR: jsonpath item method .bigint() can only be applied to a string or numeric value")
+    assert_eq(why("{}", "$.integer()"), "non_numeric_sql_json_item")
+
+@test
+boolean_method()
+    assert_eq(q("[true, 1, 0, -2, \"yes\", \"of\", \" TRUE \", \"t\", \"n\"]", "$[*].boolean()"), "true | true | false | true | true | false | true | true | false")
+    assert_eq(q("1.5", "$.boolean()"), "ERROR: argument \"1.5\" of jsonpath item method .boolean() is invalid for type boolean")
+    assert_eq(q("\"o\"", "$.boolean()"), "ERROR: argument \"o\" of jsonpath item method .boolean() is invalid for type boolean")
+    assert_eq(q("null", "$.boolean()"), "ERROR: jsonpath item method .boolean() can only be applied to a boolean, string, or numeric value")
+
+@test
+number_and_decimal_methods()
+    assert_eq(q("[\"1.50\", \" -2 \", \".5\", \"5.\", \"1e2\", 3.25]", "$[*].number()"), "1.50 | -2 | 0.5 | 5 | 100 | 3.25")
+    assert_eq(q("\"Infinity\"", "$.number()"), "ERROR: NaN or Infinity is not allowed for jsonpath item method .number()")
+    assert_eq(q("\"1a\"", "$.number()"), "ERROR: argument \"1a\" of jsonpath item method .number() is invalid for type numeric")
+    assert_eq(q("[]", "strict $.number()"), "ERROR: jsonpath item method .number() can only be applied to a string or numeric value")
+    assert_eq(q("1234.5678", "$.decimal(6, 2)"), "1234.57")
+    assert_eq(q("1234.5678", "$.decimal(4, -2)"), "1200")
+    assert_eq(q("\"1234.5678\"", "$.decimal(6)"), "1235")
+    assert_eq(q("1234.5678", "$.decimal()"), "1234.5678")
+    assert_eq(q("1234.5678", "$.decimal(5, 2)"), "ERROR: argument \"1234.5678\" of jsonpath item method .decimal() is invalid for type numeric")
+    assert_eq(q("1", "$.decimal(0)"), "ERROR: NUMERIC precision 0 must be between 1 and 1000")
+    assert_eq(q("1", "$.decimal(1, 1001)"), "ERROR: NUMERIC scale 1001 must be between -1000 and 1000")
+    assert_eq(why("1", "$.decimal(0)"), "invalid_parameter_value")
+    assert_eq(qs("1", "$.decimal(0)"), "")
+    assert_eq(q("1", "$.decimal(2147483648)"), "ERROR: precision of jsonpath item method .decimal() is out of range for type integer")
+    assert_eq(q("0.0001", "$.decimal(1, 2)"), "0.00")
+
+@test
+string_method()
+    assert_eq(q("[1.50, true, \"s\", 12345678901234567890]", "$[*].string()"), "\"1.50\" | \"true\" | \"s\" | \"12345678901234567890\"")
+    assert_eq(q("null", "$.string()"), "ERROR: jsonpath item method .string() can only be applied to a boolean, string, numeric, or datetime value")
+    assert_eq(q("[{}]", "strict $[*].string()"), "ERROR: jsonpath item method .string() can only be applied to a boolean, string, numeric, or datetime value")
+
+@test
+keyvalue_method_and_its_ids()
+    assert_eq(q("{\"b\": 2, \"a\": 1}", "$.keyvalue()"), "{\"id\": 0, \"key\": \"a\", \"value\": 1} | {\"id\": 0, \"key\": \"b\", \"value\": 2}")
+    assert_eq(q("[{\"a\": 1, \"b\": [1, 2]}, {\"c\": {\"a\": \"bbb\"}}]", "$[*].keyvalue().id"), "12 | 12 | 72")
+    assert_eq(q("{\"a\": {\"b\": 1}}", "$.keyvalue().value.keyvalue().id"), "20000000048")
+    assert_eq(qv("{}", "$x.keyvalue().id", "{\"x\": {\"y\": 1}}"), "10000000016")
+    assert_eq(q("{}", "$.keyvalue()"), "")
+    assert_eq(q("1", "$.keyvalue()"), "ERROR: jsonpath item method .keyvalue() can only be applied to an object")
+    assert_eq(why("[1]", "$.keyvalue()"), "sql_json_object_not_found")
+
+@test
+datetime_methods_are_reported_as_unsupported()
+    assert_eq(why("\"2020-01-01\"", "$.datetime()"), "feature_not_supported")
+    assert_eq(why("\"2020-01-01\"", "$.date()"), "feature_not_supported")
+    assert_eq(why("\"12:00\"", "$.time()"), "feature_not_supported")
+    assert_eq(why("\"12:00\"", "$.timestamp_tz(2)"), "feature_not_supported")
+
+// ---- exists and match
+
+@test
+exists_answers_three_ways()
+    assert_eq(ex("{\"a\": 1}", "$.a", false), "t")
+    assert_eq(ex("{\"a\": 1}", "$.b", false), "f")
+    assert_eq(ex("{\"a\": 1}", "strict $.b", false), "ERROR: JSON object does not contain key \"b\"")
+    assert_eq(ex("{\"a\": 1}", "strict $.b", true), "null")
+    assert_eq(ex("[1, \"a\"]", "strict $[*] ? (@ > 0)", false), "t")
+
+@test
+match_wants_one_boolean()
+    assert_eq(mt("1", "$ > 0", false), "t")
+    assert_eq(mt("1", "$ < 0", false), "f")
+    assert_eq(mt("1", "$ == \"a\"", false), "null")
+    assert_eq(mt("null", "$", false), "null")
+    assert_eq(mt("1", "$", false), "ERROR: single boolean result is expected")
+    assert_eq(mt("1", "$", true), "null")
+    assert_eq(mt("[true, true]", "$[*]", false), "ERROR: single boolean result is expected")
+
+@test
+query_first_answers_the_first_item()
+    val p = parse_json_path("$[*]").unwrap()
+
+    assert_eq(json_path_query_first(p, doc("[3, 4]"), json_path_args()).unwrap(), Some(Json.Int(3)))
+    assert_eq(json_path_query_first(p, doc("[]"), json_path_args()).unwrap(), None)
+
+@test
+silent_keeps_the_items_before_the_error()
+    assert_eq(qs("[1, \"a\", 2]", "strict $[*].abs()"), "1")
+    assert_eq(q("[1, \"a\", 2]", "lax $[*] ? (@.abs() > 0)"), "1 | 2")
+
+@test
+every_reason_has_its_sqlstate()
+    val pairs = ["sql_json_member_not_found", "2203A", "sql_json_array_not_found", "22039", "sql_json_object_not_found", "2203C",
+        "sql_json_number_not_found", "2203B", "non_numeric_sql_json_item", "22036", "singleton_sql_json_item_required", "22038",
+        "invalid_sql_json_subscript", "22033", "division_by_zero", "22012", "numeric_value_out_of_range", "22003",
+        "undefined_object", "42704", "invalid_parameter_value", "22023", "feature_not_supported", "0A000"]
+    var i: usize = 0
+
+    while i < pairs.len
+        val e = JsonPathError(pairs[i], 0, "m", None)
+
+        assert_eq(e.sqlstate(), pairs[i + 1], pairs[i])
+        assert(e.is_evaluation(), pairs[i])
+        assert_eq(e.to_string(), "m")
+        i += 2
+
+    assert_eq(parse_json_path("$ +").unwrap_err().sqlstate(), "42601")
+    assert(!parse_json_path("$ +").unwrap_err().is_evaluation())
+
+// ---- edge cases
+
+@test
+edge_empty_containers()
+    assert_eq(q("[]", "$.a"), "")
+    assert_eq(q("{}", "$[*]"), "{}")
+    assert_eq(q("[]", "$.**"), "[]")
+    assert_eq(q("{}", "$.keyvalue().key"), "")
+    assert_eq(q("[]", "$ ? (@ > 1)"), "")
+    assert_eq(q("[[]]", "$[*].size()"), "0")
+    assert_eq(q("[]", "strict $[0]"), "ERROR: jsonpath array subscript is out of bounds")
+
+@test
+edge_nulls()
+    assert_eq(q("null", "$.a"), "")
+    assert_eq(q("null", "$[*]"), "null")
+    assert_eq(q("[null]", "$[*] ? (@ == null)"), "null")
+    assert_eq(q("{\"a\": null}", "$.a"), "null")
+    assert_eq(q("null", "$ + 1"), "ERROR: left operand of jsonpath operator + is not a single numeric value")
+    assert_eq(q("null", "$.type()"), "\"null\"")
+
+@test
+edge_deep_nesting()
+    var d = str_builder()
+
+    for _ in 0..<100 do d.push("[")
+
+    d.push("7")
+
+    for _ in 0..<100 do d.push("]")
+
+    val text = d.finish()
+
+    assert_eq(q(text, "$.**{100}"), "7")
+    assert_eq(q(text, "$.**{last}"), "7")
+    assert_eq(q(text, "strict $" + "[0]".repeat(100)), "7")
+    assert_eq(q(text, "$" + "[*]".repeat(100)), "7")
+
+@test
+edge_huge_decimals()
+    val nines = "9".repeat(60)
+
+    assert_eq(q(nines, "$ + 1"), "1" + "0".repeat(60))
+    assert_eq(q("0." + "0".repeat(50) + "1", "$ * 2"), "0." + "0".repeat(50) + "2")
+    assert_eq(q(nines, "$ == " + nines), "true")
+    assert_eq(q(nines, "$.bigint()"), s"ERROR: argument \"$nines\" of jsonpath item method .bigint() is invalid for type bigint")
+    assert_eq(q(nines, "$.floor()"), nines)
+
+@test
+edge_strict_and_lax_for_every_structural_error()
+    val cases = ["$.a", "1", "$.*", "1", "$[*]", "1", "$[0]", "1", "$[5]", "[1]", "$.size()", "1", "$.a", "{}", "$.keyvalue()", "[{}]"]
+    var i: usize = 0
+
+    while i < cases.len
+        val p = cases[i]
+        val d = cases[i + 1]
+
+        assert(!q(d, "lax " + p).starts_with("ERROR"), s"lax $p on $d")
+
+        if p != "$.keyvalue()" then assert(q(d, "strict " + p).starts_with("ERROR"), s"strict $p on $d")
+
+        assert_eq(qs(d, "strict " + p), "", s"silent strict $p on $d")
+        i += 2
+
+// ---- random paths against a reference evaluator
+
+private struct EvLcg
+    state: u64
+
+    next(*self, bound: u64) -> u64
+        self.state = self.state *% 6364136223846793005 +% 1442695040888963407
+        (self.state >> 33) % bound
+
+private gen_doc(r: *EvLcg, depth: u64, out: *StrBuilder)
+    val pick = if depth >= 3 then r.next(5) else r.next(8)
+
+    pick match
+        0 -> out.push(s"${long(r.next(7)) - 3}")
+        1 -> out.push("null")
+        2 -> out.push(if r.next(2) == 0 then "true" else "\"s\"")
+        3 -> out.push(s"${r.next(5)}.5")
+        4 -> out.push(s"\"${key_of(r.next(3))}\"")
+        5 | 6 ->
+            out.push("{")
+
+            val n = r.next(4)
+
+            for i in 0..<n
+                if i > 0 then out.push(", ")
+
+                out.push(s"\"${key_of(r.next(3))}\": ")
+                gen_doc(r, depth + 1, out)
+
+            out.push("}")
+        _ ->
+            out.push("[")
+
+            val n = r.next(4)
+
+            for i in 0..<n
+                if i > 0 then out.push(", ")
+
+                gen_doc(r, depth + 1, out)
+
+            out.push("]")
+
+/** One step of a random path: 0 `.k`, 1 `.*`, 2 `[*]`, 3 `[n]`, 4 a filter `? (@.k <op> n)`, 5
+ * `.size()`, 6 `.type()`.
+ */
+private struct RStep
+    kind: u64
+    key: string
+    n: long
+    op: u64
+
+private gen_steps(r: *EvLcg) -> Buf[RStep]
+    val steps = buf[RStep]()
+    val count = r.next(5)
+
+    for _ in 0..<count
+        steps.push(RStep(r.next(7), key_of(r.next(3)), long(r.next(4)) - 1, r.next(6)))
+
+    steps
+
+private op_text(i: u64) -> string = i match
+    0 -> "=="
+    1 -> "!="
+    2 -> "<"
+    3 -> "<="
+    4 -> ">"
+    _ -> ">="
+
+private key_of(i: u64) -> string = if i == 0 then "a" elif i == 1 then "b" else "c"
+
+private steps_text(steps: Buf[RStep]) -> string
+    var sb = str_builder()
+
+    sb.push("$")
+
+    for s in steps
+        s.kind match
+            0 -> sb.push(s".${s.key}")
+            1 -> sb.push(".*")
+            2 -> sb.push("[*]")
+            3 -> sb.push(s"[${s.n}]")
+            4 -> sb.push(s" ? (@.${s.key} ${op_text(s.op)} ${s.n})")
+            5 -> sb.push(".size()")
+            _ -> sb.push(".type()")
+
+    sb.finish()
+
+private ref_member(v: Json, key: string) -> Option[Json] = v match
+    Obj(ms) ->
+        for m in ms
+            if m.key == key then return Some(m.value)
+
+        None
+    _ -> None
+
+// The lax-mode answer of one comparison of a member of `v` against `n`.
+private ref_filter(v: Json, s: RStep) -> bool
+    val left = buf[Json]()
+
+    v match
+        Obj(_) -> ref_member(v, s.key) match
+            Some(x) -> left.push(x)
+            None -> ()
+        Arr(items) ->
+            for e in items
+                ref_member(e, s.key) match
+                    Some(x) -> left.push(x)
+                    None -> ()
+        _ -> ()
+
+    for x in left
+        val items = buf[Json]()
+
+        x match
+            Arr(es) ->
+                for e in es do items.push(e)
+            _ -> items.push(x)
+
+        for y in items
+            if y.is_null() && s.op == 1 then return true
+
+            val d = y.as_decimal()
+
+            if d.is_some()
+                val c = d.unwrap().compare(decimal_of_long(s.n))
+                val t = s.op match
+                    0 -> c == 0
+                    1 -> c != 0
+                    2 -> c < 0
+                    3 -> c <= 0
+                    4 -> c > 0
+                    _ -> c >= 0
+
+                if t then return true
+
+    false
+
+private ref_step(v: Json, s: RStep, out: Buf[Json])
+    s.kind match
+        0 -> v match
+            Arr(items) ->
+                for e in items
+                    ref_member(e, s.key) match
+                        Some(x) -> out.push(x)
+                        None -> ()
+            _ -> ref_member(v, s.key) match
+                Some(x) -> out.push(x)
+                None -> ()
+        1 -> v match
+            Obj(ms) ->
+                for m in ms do out.push(m.value)
+            Arr(items) ->
+                for e in items
+                    e match
+                        Obj(ms) ->
+                            for m in ms do out.push(m.value)
+                        _ -> ()
+            _ -> ()
+        2 -> v match
+            Arr(items) ->
+                for e in items do out.push(e)
+            _ -> out.push(v)
+        3 -> v match
+            Arr(items) -> if s.n >= 0 && s.n < long(items.len()) then out.push(items[usize(s.n)])
+            _ -> if s.n == 0 then out.push(v)
+        4 -> v match
+            Arr(items) ->
+                for e in items
+                    if ref_filter(e, s) then out.push(e)
+            _ -> if ref_filter(v, s) then out.push(v)
+        5 -> out.push(Json.Int(v match
+            Arr(items) -> long(items.len())
+            _ -> 1))
+        _ -> out.push(Json.Str(v.type_name()))
+
+private ref_eval(root: Json, steps: Buf[RStep]) -> Buf[Json]
+    var items = buf[Json]()
+
+    items.push(root)
+
+    for s in steps
+        val next = buf[Json]()
+
+        for v in items do ref_step(v, s, next)
+
+        items = next
+
+    items
+
+@test
+random_lax_paths_agree_with_a_reference_evaluator()
+    var r = EvLcg(20261213)
+
+    for n in 0..<3000
+        var d = str_builder()
+
+        gen_doc(&r, 0, &d)
+
+        val text = d.finish()
+        val steps = gen_steps(&r)
+        val path = steps_text(steps)
+        val root = jsonb_of(doc(text))
+        val want = render(Ok(ref_eval(root, steps)))
+
+        assert_eq(q(text, path), want, s"case $n: $path on $text")

@@ -45,6 +45,13 @@ const MaxJsonPathDepth: usize = 256
  * -- or, where a `like_regex` pattern does not compile, the `regex` package's reason name, with that
  * package's error in `regex`. `offset` is the byte offset in the path of the token at fault (for a
  * pattern, of the pattern's string literal; the offset within the pattern is `regex`'s).
+ *
+ * Running a path (`json_path_query` and its family) raises the same type with offset 0 and a
+ * `reason` named after PostgreSQL's error condition, one of `sql_json_member_not_found`,
+ * `sql_json_array_not_found`, `sql_json_object_not_found`, `sql_json_number_not_found`,
+ * `non_numeric_sql_json_item`, `singleton_sql_json_item_required`, `invalid_sql_json_subscript`,
+ * `division_by_zero`, `numeric_value_out_of_range`, `undefined_object`, `invalid_parameter_value` and
+ * `feature_not_supported`; `sqlstate()` gives the condition's code.
  */
 struct JsonPathError derives Eq
     reason: string
@@ -55,7 +62,34 @@ struct JsonPathError derives Eq
     /** Whether the fault is a `like_regex` pattern that does not compile, rather than the path. */
     is_regex(self) -> bool = self.regex.is_some()
 
-    to_string(self) -> string = s"${self.message} at offset ${self.offset}"
+    /** Whether the error came from running a path rather than from reading one. */
+    is_evaluation(self) -> bool = jp_eval_sqlstate(self.reason).is_some()
+
+    /** The SQLSTATE PostgreSQL raises for the error: `42601` (syntax error) for a path that does not
+     * read, `2201B` for a pattern that does not compile, and for an evaluation error the code of the
+     * condition its `reason` is named after.
+     */
+    sqlstate(self) -> string = jp_eval_sqlstate(self.reason) match
+        Some(code) -> code
+        None -> if self.is_regex() then "2201B" else "42601"
+
+    to_string(self) -> string = if self.is_evaluation() then self.message else s"${self.message} at offset ${self.offset}"
+
+/** The SQLSTATE of each evaluation reason; `None` for a reason of the reader. */
+private jp_eval_sqlstate(reason: string) -> Option[string] = reason match
+    "sql_json_member_not_found" -> Some("2203A")
+    "sql_json_array_not_found" -> Some("22039")
+    "sql_json_object_not_found" -> Some("2203C")
+    "sql_json_number_not_found" -> Some("2203B")
+    "non_numeric_sql_json_item" -> Some("22036")
+    "singleton_sql_json_item_required" -> Some("22038")
+    "invalid_sql_json_subscript" -> Some("22033")
+    "division_by_zero" -> Some("22012")
+    "numeric_value_out_of_range" -> Some("22003")
+    "undefined_object" -> Some("42704")
+    "invalid_parameter_value" -> Some("22023")
+    "feature_not_supported" -> Some("0A000")
+    _ -> None
 
 // ---- the path tree
 

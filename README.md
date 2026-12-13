@@ -38,7 +38,7 @@ Name it in your project's `package.hocon` and `sysl build` fetches it:
 
 ```hocon
 dependencies {
-  json { git = "github.com/sysl-lang/json", version = "0.3.0" }
+  json { git = "github.com/sysl-lang/json", version = "0.4.0" }
 }
 ```
 
@@ -260,11 +260,74 @@ The tests check every case of PostgreSQL 17's `jsonpath` regression output, vend
 `tests/jsonpath/` under the PostgreSQL licence (`tests/jsonpath/POSTGRESQL-COPYRIGHT`), and 3,000
 seeded random paths that must print and read back as the same tree.
 
+### Running a path
+
+A path runs against a document the way PostgreSQL 17's `jsonb_path_*` functions run it:
+
+```sysl
+import sh.sysl.json.path.{json_path_args, json_path_query, parse_json_path}
+
+val p = parse_json_path("$.items[*] ? (@.price > $min).name").unwrap()
+val vars = parse(source_of("v.json", "{\"min\": 10}")).unwrap()
+
+json_path_query(p, doc, json_path_args().with_vars(vars))   // Ok(the names), or Err(JsonPathError)
+```
+
+| Function | PostgreSQL | Answers |
+|---|---|---|
+| `json_path_query(path, doc, args)` | `jsonb_path_query` | `Result[Buf[Json], JsonPathError]`, every item in order |
+| `json_path_query_first(path, doc, args)` | `jsonb_path_query_first` | `Result[Option[Json], JsonPathError]` |
+| `json_path_exists(path, doc, args)` | `jsonb_path_exists`, `@?` | `Result[Option[bool], JsonPathError]`; `None` is unknown |
+| `json_path_match(path, doc, args)` | `jsonb_path_match`, `@@` | `Result[Option[bool], JsonPathError]`; `None` is unknown |
+
+`JsonPathArgs` carries `vars`, an object whose members are the `$name` variables, and `silent`; build
+one with `json_path_args()`, `.with_vars(v)` and `.with_silent(b)`. The `@?` and `@@` operators are the
+two predicate functions with `silent` set.
+
+**Lax and strict are PostgreSQL's.** Lax mode unwraps an array that a member accessor, a filter or a
+method is applied to, wraps a non-array that an array accessor is applied to, and turns structural
+errors — a missing key, an accessor on the wrong shape, a subscript out of bounds — into no items.
+Strict mode raises them. Every other error is raised in both modes unless `silent` is set; inside a
+filter or a comparison an error makes the predicate unknown. A variable missing from `vars`, and
+`vars` that is not an object, are raised even when silent, as PostgreSQL raises them.
+
+The document is read through its `jsonb` view, so members are visited in `jsonb`'s order and a repeated
+key keeps its last value. Arithmetic is exact on `Decimal`s with `numeric`'s scales (division keeps at
+least sixteen significant digits); comparisons follow PostgreSQL's cross-type rules (two kinds compare
+unknown, except that `null` is unequal to everything); strings compare by code point. Every item method
+is here — `type`, `size`, `double`, `ceiling`, `floor`, `abs`, `keyvalue` (with PostgreSQL's `id`s),
+`bigint`, `boolean`, `integer`, `number`, `string`, `decimal` — except the datetime ones.
+
+An evaluation error is a `JsonPathError` whose `reason` is the name of PostgreSQL's error condition;
+`sqlstate()` gives its code and `is_evaluation()` tells it from a reading error:
+
+| `reason` | SQLSTATE | Raised for |
+|---|---|---|
+| `sql_json_member_not_found` | 2203A | a missing key, a member accessor on a non-object (strict) |
+| `sql_json_array_not_found` | 22039 | an array accessor or `.size()` on a non-array (strict) |
+| `sql_json_object_not_found` | 2203C | `.*` or `.keyvalue()` on a non-object |
+| `sql_json_number_not_found` | 2203B | a unary `+` or `-` on a non-number |
+| `non_numeric_sql_json_item` | 22036 | an item method given what it cannot convert |
+| `singleton_sql_json_item_required` | 22038 | an arithmetic operand that is not one number; `json_path_match` without one boolean |
+| `invalid_sql_json_subscript` | 22033 | a subscript out of bounds (strict), not one number, or past `int4` |
+| `division_by_zero` | 22012 | `/` or `%` by zero |
+| `numeric_value_out_of_range` | 22003 | arithmetic past `numeric`'s range |
+| `undefined_object` | 42704 | a variable `vars` does not hold |
+| `invalid_parameter_value` | 22023 | `vars` not an object; `.decimal()` precision or scale out of range |
+| `feature_not_supported` | 0A000 | a datetime method |
+
+A reading error's `sqlstate()` is `42601`, or `2201B` for a pattern that does not compile.
+
+The evaluator's tests run PostgreSQL 17's `jsonb_jsonpath` regression output, vendored beside
+`jsonpath.out`: all 526 single-call cases that do not use a datetime method give PostgreSQL's rows or
+its error message word for word, and the three table cases (`&&` and `||` over three values, and
+string comparison over 144 pairs) give every row. The 289 datetime cases are skipped. 3,000 seeded
+random lax paths are checked against a small reference evaluator.
+
 ## What is deliberately not here
 
-**No SQL/JSON path evaluator, yet.** A path is read, checked and printed; running one against a
-document (`jsonb_path_query` and its family, the item methods, `like_regex` matching) is the next
-piece of this package.
+**No datetime methods, yet.** `.datetime()`, `.date()`, `.time()`, `.time_tz()`, `.timestamp()` and
+`.timestamp_tz()` are read and printed, and running one is `feature_not_supported`.
 
 **No streaming reader.** The whole input has to be one value and trailing text is refused, which is
 what makes this a reader for documents rather than for a stream of them.
@@ -284,5 +347,6 @@ A recursive-descent reader has the machine's stack for a depth limit, and hostil
 
 ## Licence
 
-ISC. `tests/jsonpath/jsonpath.out` is PostgreSQL's, under the PostgreSQL licence in
-`tests/jsonpath/POSTGRESQL-COPYRIGHT`; it is test data only and no part of the package.
+ISC. `tests/jsonpath/jsonpath.out` and `tests/jsonpath/jsonb_jsonpath.out` are PostgreSQL's
+(REL_17_STABLE), under the PostgreSQL licence in `tests/jsonpath/POSTGRESQL-COPYRIGHT`; they are test
+data only and no part of the package.
