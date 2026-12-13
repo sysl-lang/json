@@ -59,6 +59,12 @@ struct JsonPathError derives Eq
     message: string
     regex: Option[RegexError]
 
+    /** Whether evaluation ends with this error whatever `silent` says: set for a datetime hook's
+     * error that PostgreSQL raises outright (a conversion needing the session time zone, a malformed
+     * `.datetime` template), never for a path that does not parse.
+     */
+    hard: bool
+
     /** Whether the fault is a `like_regex` pattern that does not compile, rather than the path. */
     is_regex(self) -> bool = self.regex.is_some()
 
@@ -299,7 +305,7 @@ private const JpSpecials: string = "?%$.[]{}()|&!=<>@#,*:-+/\\\""
 private const JpPairs: string = "==!=<><=>=&&||**"
 
 private jp_fail[T](at: usize, reason: string, message: string) -> Result[T, JsonPathError] =
-    Err(JsonPathError(reason, at, message, None))
+    Err(JsonPathError(reason, at, message, None, false))
 
 private jp_is_blank(c: u8) -> bool =
     c == u8(' ') || c == u8('\t') || c == u8('\n') || c == u8('\r') || c == 0x0c
@@ -928,7 +934,7 @@ private struct JpParser
 
         regex_compile_with(pattern, flags.regex_flags()) match
             Ok(_) -> Ok(JpLikeRegex(left, pattern, flags))
-            Err(e) -> Err(JsonPathError(e.reason.name(), pattern_at, e.message, Some(e)))
+            Err(e) -> Err(JsonPathError(e.reason.name(), pattern_at, e.message, Some(e), false))
 
     additive(*self) -> Result[JpExpr, JsonPathError]
         var left = self.multiplicative()?

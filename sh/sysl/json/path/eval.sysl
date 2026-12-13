@@ -116,7 +116,7 @@ json_path_match(path: JsonPath, doc: Json, args: JsonPathArgs) -> Result[Option[
 // ---- the machinery
 
 /** An evaluation error: no offset, since it is about the document rather than the path's text. */
-private jp_eval_error(reason: string, message: string) -> JsonPathError = JsonPathError(reason, 0, message, None)
+private jp_eval_error(reason: string, message: string) -> JsonPathError = JsonPathError(reason, 0, message, None, false)
 
 // An item and, where it lies inside a document, variables or a generated object, the byte offset
 // of its `jsonb` storage within that base -- what `.keyvalue()` builds its `id` from. -1 is no offset.
@@ -394,7 +394,7 @@ private jp_datetime(cx: *JpCx, steps: Buf[JpStep], k: usize, target: Option[Json
     cx.datetime.parse(text.unwrap(), target, template, p, cx.use_tz) match
         Ok(d) -> jp_next(cx, steps, k + 1, JpItem(Json.Str(cx.datetime.format(d)), -1, Some(d)), found, want)
         Err(e) ->
-            if e.reason == "feature_not_supported" then return jp_hard(cx, e.reason, e.message)
+            if e.hard || e.reason == "feature_not_supported" then return jp_hard(cx, e.reason, e.message)
 
             jp_fail(cx, e.reason, e.message)
 

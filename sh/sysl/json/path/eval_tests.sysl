@@ -875,7 +875,7 @@ every_reason_has_its_sqlstate()
     var i: usize = 0
 
     while i < pairs.len
-        val e = JsonPathError(pairs[i], 0, "m", None)
+        val e = JsonPathError(pairs[i], 0, "m", None, false)
 
         assert_eq(e.sqlstate(), pairs[i + 1], pairs[i])
         assert(e.is_evaluation(), pairs[i])

@@ -147,14 +147,49 @@ template_years_of_four_three_two_and_one_digits()
     assert_eq(tmpl("75-03-10", "YY-MM-DD"), "\"1975-03-10\"")
     assert_eq(tmpl("7-03-10", "Y-MM-DD"), "\"2007-03-10\"")
     assert_eq(tmpl("2,017-03-10", "Y,YYY-MM-DD"), "\"2017-03-10\"")
-    assert_eq(tmpl("49-03-10", "RR-MM-DD"), "\"2049-03-10\"")
-    assert_eq(tmpl("2017-03-10", "RRRR-MM-DD"), "\"2017-03-10\"")
+
+@test
+template_rr_is_not_a_field()
+    assert_eq(tmpl("49-03-10", "RR-MM-DD"), "ERROR: invalid datetime format separator: \"R\"")
+    assert_eq(tmpl("2017-03-10", "RRRR-MM-DD"), "ERROR: invalid datetime format separator: \"R\"")
+    assert_eq(tmpl("2017-03-10", "rrrr-mm-dd"), "ERROR: invalid datetime format separator: \"r\"")
 
 @test
 template_month_and_day_names_ignore_case()
     assert_eq(tmpl("Fri 10 Mar 2017", "Dy DD Mon YYYY"), "\"2017-03-10\"")
     assert_eq(tmpl("FRIDAY 10 march 2017", "DAY DD MONTH YYYY"), "\"2017-03-10\"")
-    assert_eq(tmpl("10 Mxr 2017", "DD Mon YYYY"), "ERROR: invalid value \"Mxr 2017\" for \"MON\"")
+    assert_eq(tmpl("10 Mxr 2017", "DD Mon YYYY"), "ERROR: invalid value \"Mxr\" for \"Mon\"")
+
+@test
+template_errors_name_the_field_as_the_template_spells_it()
+    assert_eq(tmpl("10 Mxr 2017", "DD MON YYYY"), "ERROR: invalid value \"Mxr\" for \"MON\"")
+    assert_eq(tmpl("10 mxr 2017", "DD mon YYYY"), "ERROR: invalid value \"mxr\" for \"mon\"")
+    assert_eq(tmpl("10 Foo 2017", "DD MONTH YYYY"), "ERROR: invalid value \"Foo\" for \"MONTH\"")
+    assert_eq(tmpl("10 Foo 2017", "DD Month YYYY"), "ERROR: invalid value \"Foo\" for \"Month\"")
+    assert_eq(tmpl("Xyzzy 10 Mar 2017", "Dy DD Mon YYYY"), "ERROR: invalid value \"Xyzzy\" for \"Dy\"")
+    assert_eq(tmpl("Xyzzy 10 Mar 2017", "DAY DD Mon YYYY"), "ERROR: invalid value \"Xyzzy\" for \"DAY\"")
+    assert_eq(tmpl("Xyzzy 10 Mar 2017", "Day DD Mon YYYY"), "ERROR: invalid value \"Xyzzy\" for \"Day\"")
+    assert_eq(tmpl("x:1", "hh24:mi"), "ERROR: invalid value \"x:\" for \"hh24\"")
+    assert_eq(tmpl("x017-03-10", "YYYY-MM-DD"), "ERROR: invalid value \"x017\" for \"YYYY\"")
+    assert_eq(tmpl("2017 abc", "YYYY DDD"), "ERROR: invalid value \"abc\" for \"DDD\"")
+    assert_eq(tmpl("abc", "AM"), "ERROR: invalid value \"abc\" for \"AM\"")
+    assert_eq(tmpl("12:00 abc", "HH:MI A.M."), "ERROR: invalid value \"abc\" for \"A.M.\"")
+    assert_eq(tmpl("10 xyz", "DD BC"), "ERROR: invalid value \"xyz\" for \"BC\"")
+    assert_eq(tmpl("12 xyz", "HH24 FF3"), "ERROR: invalid value \"xyz\" for \"FF3\"")
+    assert_eq(tmpl("2017-03-10 q", "YYYY-MM-DD TZH"), "ERROR: invalid value \"q\" for \"TZH\"")
+    assert_eq(tmpl("10 11", "dd dd"), "ERROR: conflicting values for \"dd\" field in formatting string")
+
+@test
+template_capitalized_spellings_are_the_four_names_only()
+    assert_eq(tmpl("12", "Hh24"), "ERROR: invalid datetime format separator: \"H\"")
+    assert_eq(tmpl("2017-03-10", "Yyyy-Mm-Dd"), "ERROR: invalid datetime format separator: \"M\"")
+    assert_eq(tmpl("12:30 am", "HH12:MI Am"), "ERROR: invalid datetime format separator: \"A\"")
+    assert_eq(tmpl("12:30:11", "HH24:MI:Ss"), "ERROR: invalid datetime format separator: \"S\"")
+    assert_eq(tmpl("2017-3-10", "Fmyyyy-fmmm-dd"), "ERROR: invalid datetime format separator: \"F\"")
+    assert_eq(tmpl("2017-3-10", "fmyyyy-FMmm-dd"), "\"2017-03-10\"")
+    assert_eq(tmpl("Fri 10 Mar 2017", "DY DD MON YYYY"), "\"2017-03-10\"")
+    assert_eq(tmpl("Fri 10 Mar 2017", "dy dd mon yyyy"), "\"2017-03-10\"")
+    assert_eq(tmpl("2017-03-10", "FXYYYY-MM-DD"), "\"2017-03-10\"")
 
 @test
 template_day_of_year_and_julian_day()
@@ -175,7 +210,11 @@ template_era()
     assert_eq(tmpl("0044-03-15 BC", "YYYY-MM-DD BC"), "\"0044-03-15 BC\"")
     assert_eq(tmpl("2017-03-10 AD", "YYYY-MM-DD AD"), "\"2017-03-10\"")
     assert_eq(tmpl("0044-03-15 b.c.", "YYYY-MM-DD B.C."), "\"0044-03-15 BC\"")
-    assert_eq(tmpl("0000-01-01 BC", "YYYY-MM-DD BC"), "ERROR: inconsistent use of year 0000 and \"BC\"")
+    assert_eq(tmpl("0000-01-01 BC", "YYYY-MM-DD BC"), "\"0001-01-01 BC\"")
+    assert_eq(tmpl("0001-01-01 BC", "YYYY-MM-DD BC"), "\"0001-01-01 BC\"")
+    assert_eq(tmpl("0000-12-31 BC", "YYYY-MM-DD BC"), "\"0001-12-31 BC\"")
+    assert_eq(tmpl("0000-01-01", "YYYY-MM-DD"), "\"0001-01-01 BC\"")
+    assert_eq(tmpl("0000-01-01 AD", "YYYY-MM-DD AD"), "\"0001-01-01 BC\"")
 
 @test
 template_seconds_past_midnight()
@@ -212,7 +251,9 @@ template_lower_case_keywords()
 template_kind_follows_its_fields()
     assert_eq(on("12:00 +01", "datetime(\"HH24:MI TZH\").type()"), "\"time with time zone\"")
     assert_eq(on("2017 12 +01", "datetime(\"YYYY HH24 TZH\").type()"), "\"timestamp with time zone\"")
-    assert_eq(tmpl("+05", "TZH"), "ERROR: datetime format is zoned but not timed")
+    assert_eq(tmpl("2017-03-10 +05", "YYYY-MM-DD TZH"), "ERROR: datetime format is zoned but not timed")
+    assert_eq(tmpl("+05", "TZH"), "ERROR: datetime format is not dated and not timed")
+    assert_eq(tmpl("2017-03-10", "YYYY-MM-DD TZH"), "ERROR: input string is too short for datetime format")
 
 @test
 template_errors_and_their_codes()
@@ -231,7 +272,12 @@ template_errors_and_their_codes()
 @test
 a_template_error_is_soft()
     assert_eq(dqs("\"12:61\"", "$.datetime(\"HH24:MI\")"), "")
-    assert_eq(dqs("\"12:34\"", "$.datetime(\"HH24T\")"), "")
+
+@test
+a_malformed_template_is_a_hard_error()
+    assert_eq(dqs("\"12:34\"", "$.datetime(\"HH24T\")"), "ERROR: invalid datetime format separator: \"T\"")
+    assert_eq(dq("[\"12:34\"]", "$[*] ? (@.datetime(\"HH24T\") == \"12:34\".datetime())"), "ERROR: invalid datetime format separator: \"T\"")
+    assert_eq(dqs("\"12:34\"", "$.datetime(\"HH24:MI\")"), "\"12:34:00\"")
 
 // ---- precision
 
@@ -281,6 +327,48 @@ a_session_zone_other_than_utc_is_the_hooks()
     assert_eq(dt_render(dt_run("\"2017-03-10\"", "$.timestamp_tz()", a)), "\"2017-03-10T00:00:00-03:30\"")
     assert_eq(dt_render(dt_run("\"2017-03-10 01:00:00Z\"", "$.timestamp()", a)), "\"2017-03-09T21:30:00\"")
     assert_eq(dt_render(dt_run("\"2017-03-10 01:00:00Z\"", "$.time_tz()", a)), "\"21:30:00-03:30\"")
+
+/** A zone that is two hours west of UTC before the instant `at` and three hours west from it on. */
+private struct Flipping
+    at: long
+end Flipping
+
+impl JsonPathTimeZone for Flipping
+    utc_offset(self, utc: long) -> long = if utc < self.at then -7200 else -10800
+
+    local_offset(self, local: long) -> long = if local < self.at - 10800 * 1000000 then -7200 else -10800
+
+private const FlipDay: long = 9497 * 86400000000
+private const Dec13: long = 9843 * 86400000000
+
+private flipping_at(start: long) -> JsonPathArgs = json_path_args().with_tz(true).with_datetime(pg_datetime_at(Flipping(FlipDay), start))
+
+// `time_timetz` takes the offset in force today, not on 2000-01-01.
+@test
+a_time_becomes_a_timetz_with_todays_offset()
+    assert_eq(dt_render(dt_run("\"12:00:00\"", "$.time_tz()", flipping_at(Dec13 + 43200000000))), "\"12:00:00-03:00\"")
+    assert_eq(dt_render(dt_run("\"12:00:00\"", "$.time_tz()", flipping_at(FlipDay - 1))), "\"12:00:00-02:00\"")
+    assert_eq(dt_render(dt_run("\"12:00:00\"", "$.time_tz()", flipping_at(FlipDay + 43200000000))), "\"12:00:00-03:00\"")
+
+// Today is the date of the transaction start in the session zone, not in UTC.
+@test
+today_is_the_date_in_the_session_zone()
+    assert_eq(dt_render(dt_run("\"12:00:00\"", "$.time_tz()", flipping_at(FlipDay + 3600000000))), "\"12:00:00-02:00\"")
+    assert_eq(dt_render(dt_run("\"12:00:00\"", "$.time_tz()", flipping_at(FlipDay + 3 * 3600000000 - 1))), "\"12:00:00-02:00\"")
+    assert_eq(dt_render(dt_run("\"12:00:00\"", "$.time_tz()", flipping_at(FlipDay + 3 * 3600000000))), "\"12:00:00-03:00\"")
+    assert_eq(dt_render(dt_run("\"12:00:00\"", "$.time_tz()", flipping_at(FlipDay - 3600000000))), "\"12:00:00-02:00\"")
+
+@test
+a_time_compares_with_a_timetz_at_todays_offset()
+    assert_eq(dt_render(dt_run("null", "\"12:00:00\".time() == \"12:00:00-03\".time_tz()", flipping_at(Dec13))), "true")
+    assert_eq(dt_render(dt_run("null", "\"12:00:00\".time() == \"12:00:00-03\".time_tz()", flipping_at(FlipDay - 1))), "false")
+    assert_eq(dt_render(dt_run("null", "\"12:00:00-03\".time_tz() == \"12:00:00\".time()", flipping_at(Dec13))), "true")
+    assert_eq(dt_render(dt_run("null", "\"12:00:00-02\".time_tz() == \"12:00:00\".time()", flipping_at(FlipDay - 1))), "true")
+
+@test
+a_timestamptz_converts_to_a_timetz_at_its_own_instant()
+    assert_eq(dt_render(dt_run("\"2000-01-01 12:00:00Z\"", "$.time_tz()", flipping_at(Dec13))), "\"10:00:00-02:00\"")
+    assert_eq(dt_render(dt_run("\"2026-12-13 12:00:00Z\"", "$.time_tz()", flipping_at(0))), "\"09:00:00-03:00\"")
 
 // ---- comparisons
 
@@ -354,9 +442,34 @@ year_boundaries()
     assert_eq(tmpl("0001-12-31 BC", "YYYY-MM-DD BC"), "\"0001-12-31 BC\"")
     assert_eq(cmp("\"0001-12-31 BC\".datetime(\"YYYY-MM-DD BC\") < \"0001-01-01\".date()"), "true")
 
+// A timestamp is a count of microseconds from 2000-01-01, and a half rounds away from zero in that
+// count: up after the turn of the year 2000, down before it.
 @test
-before_2000_a_half_rounds_away_from_zero_as_postgresql_does()
+a_half_rounds_away_from_the_year_2000()
     assert_eq(on("1999-12-31 23:59:59.5", "timestamp(0)"), "\"1999-12-31T23:59:59\"")
+    assert_eq(on("2000-01-01 00:00:00.5", "timestamp(0)"), "\"2000-01-01T00:00:01\"")
+    assert_eq(on("1999-12-31 23:59:59.4", "timestamp(0)"), "\"1999-12-31T23:59:59\"")
+    assert_eq(on("1999-12-31 23:59:59.500001", "timestamp(0)"), "\"2000-01-01T00:00:00\"")
+    assert_eq(on("1969-12-31 23:59:59.5", "timestamp(0)"), "\"1969-12-31T23:59:59\"")
+    assert_eq(on("1900-01-01 12:00:00.5", "timestamp(0)"), "\"1900-01-01T12:00:00\"")
+    assert_eq(on("1000-01-01 00:00:00.5", "timestamp(0)"), "\"1000-01-01T00:00:00\"")
+    assert_eq(on("1999-12-31 23:59:59.25", "timestamp(1)"), "\"1999-12-31T23:59:59.2\"")
+    assert_eq(on("1999-12-31 23:59:59.75", "timestamp(1)"), "\"1999-12-31T23:59:59.7\"")
+    assert_eq(on("1999-12-31 23:59:59.55", "timestamp(1)"), "\"1999-12-31T23:59:59.5\"")
+    assert_eq(on("1999-12-31 23:59:59.65", "timestamp(1)"), "\"1999-12-31T23:59:59.6\"")
+    assert_eq(on("2000-01-01 00:00:00.25", "timestamp(1)"), "\"2000-01-01T00:00:00.3\"")
+
+@test
+a_half_of_a_timestamptz_rounds_away_from_the_year_2000_too()
+    assert_eq(on("1999-12-31 23:59:59.5Z", "timestamp_tz(0)"), "\"1999-12-31T23:59:59+00:00\"")
+    assert_eq(on("1999-12-31 23:59:59.75Z", "timestamp_tz(0)"), "\"2000-01-01T00:00:00+00:00\"")
+    assert_eq(on("2000-01-01 00:00:00.5Z", "timestamp_tz(0)"), "\"2000-01-01T00:00:01+00:00\"")
+
+@test
+a_half_of_a_time_rounds_up()
+    assert_eq(on("12:00:00.5", "time(0)"), "\"12:00:01\"")
+    assert_eq(on("23:59:59.5", "time(0)"), "\"24:00:00\"")
+    assert_eq(on("00:00:00.5", "time(0)"), "\"00:00:01\"")
 
 @test
 midnight_at_the_end_of_the_day()
@@ -386,7 +499,7 @@ fractions_of_six_digits_and_more()
 
 @test
 empty_templates_and_empty_texts()
-    assert_eq(tmpl("12:34", ""), "ERROR: trailing characters remain in input string after datetime format")
+    assert_eq(tmpl("12:34", ""), "ERROR: datetime format is not dated and not timed")
     assert_eq(tmpl("", ""), "ERROR: datetime format is not dated and not timed")
     assert_eq(tmpl("", "HH24"), "ERROR: input string is too short for datetime format")
     assert_eq(on("", "datetime()"), "ERROR: datetime format is not recognized: \"\"")
@@ -411,7 +524,7 @@ impl JsonPathDatetimeHook for DayCount
         var n: long = 0
 
         for b in text.bytes
-            if b < u8('0') || b > u8('9') then return Err(JsonPathError("invalid_datetime_format", 0, s"not a day count: $text", None))
+            if b < u8('0') || b > u8('9') then return Err(JsonPathError("invalid_datetime_format", 0, s"not a day count: $text", None, false))
 
             n = n * 10 + long(b - u8('0'))
 
@@ -439,8 +552,8 @@ output_of_a_datetime_is_a_json_string()
 
 @test
 datetime_reasons_have_their_sqlstates()
-    assert_eq(JsonPathError("invalid_datetime_format", 0, "", None).sqlstate(), "22007")
-    assert_eq(JsonPathError("datetime_field_overflow", 0, "", None).sqlstate(), "22008")
-    assert_eq(JsonPathError("invalid_time_zone_displacement_value", 0, "", None).sqlstate(), "22009")
-    assert_eq(JsonPathError("invalid_argument_for_sql_json_datetime_function", 0, "", None).sqlstate(), "22031")
-    assert(JsonPathError("invalid_datetime_format", 0, "", None).is_evaluation())
+    assert_eq(JsonPathError("invalid_datetime_format", 0, "", None, false).sqlstate(), "22007")
+    assert_eq(JsonPathError("datetime_field_overflow", 0, "", None, false).sqlstate(), "22008")
+    assert_eq(JsonPathError("invalid_time_zone_displacement_value", 0, "", None, false).sqlstate(), "22009")
+    assert_eq(JsonPathError("invalid_argument_for_sql_json_datetime_function", 0, "", None, false).sqlstate(), "22031")
+    assert(JsonPathError("invalid_datetime_format", 0, "", None, false).is_evaluation())

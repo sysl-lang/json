@@ -325,9 +325,11 @@ a datetime or `null`.
 
 The hook shipped is **`pg_datetime()`**, PostgreSQL 17's rules with the **session time zone fixed at
 UTC**; `pg_datetime_in(zone)` takes any `JsonPathTimeZone` (`utc_offset` and `local_offset`, in seconds
-east), and `FixedTimeZone(seconds)` is one. It reads, without a template, `yyyy-mm-dd`, `HH24:MI:SS`
+east), and `FixedTimeZone(seconds)` is one; `pg_datetime_at(zone, start)` also fixes the transaction
+start (microseconds since 2000-01-01 UTC), whose date in `zone` a time converted to a timetz takes its
+offset on, as PostgreSQL's `time_timetz` does with today's date. It reads, without a template, `yyyy-mm-dd`, `HH24:MI:SS`
 with optional `.US` and `TZ`, and a date and such a time joined by a space or `T`; with one, the
-`to_timestamp` fields in standard mode — `YYYY` `YYY` `YY` `Y` `Y,YYY` `RRRR` `RR` `MM` `MON` `MONTH`
+`to_timestamp` fields in standard mode — `YYYY` `YYY` `YY` `Y` `Y,YYY` `MM` `MON` `MONTH`
 `DD` `DDD` `DAY` `DY` `J` `HH` `HH12` `HH24` `AM` `PM` `A.M.` `P.M.` `AD` `BC` `A.D.` `B.C.` `MI` `SS`
 `SSSS` `SSSSS` `MS` `US` `FF1`–`FF6` `TZH` `TZM` `TZ` `OF` `FX`, an `FM` prefix, the separators
 `-./,':;` and space, and double-quoted text. `TZ` takes a numeric offset or a fixed-offset abbreviation
@@ -356,7 +358,7 @@ An evaluation error is a `JsonPathError` whose `reason` is the name of PostgreSQ
 | `invalid_parameter_value` | 22023 | `vars` not an object; `.decimal()` precision or scale out of range |
 | `feature_not_supported` | 0A000 | a datetime conversion or comparison that needs the session time zone without `use_tz` (raised even when silent) |
 | `invalid_argument_for_sql_json_datetime_function` | 22031 | a datetime method on a non-string; a text no default format reads; a precision past `int4` |
-| `invalid_datetime_format` | 22007 | a template that does not compile, or a text it does not read |
+| `invalid_datetime_format` | 22007 | a template that does not compile (raised even when silent), or a text it does not read |
 | `datetime_field_overflow` | 22008 | a field out of range (month 13, February 30, 24:00), a date or timestamp out of range |
 | `invalid_time_zone_displacement_value` | 22009 | an offset beyond ±15:59 |
 
