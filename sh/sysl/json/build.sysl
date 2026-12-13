@@ -36,7 +36,7 @@ struct ArrayBuilder
 
     push_int(*self, n: long) = self.items.push(Int(n))
 
-    push_real(*self, x: real) = self.items.push(Real(x))
+    push_real(*self, x: real) = self.items.push(from_real(x))
 
     push_str(*self, s: string) = self.items.push(Str(s))
 
@@ -65,7 +65,7 @@ struct ObjectBuilder
 
     put_int(*self, key: string, n: long) = self.members.push(Member(key, Int(n)))
 
-    put_real(*self, key: string, x: real) = self.members.push(Member(key, Real(x)))
+    put_real(*self, key: string, x: real) = self.members.push(Member(key, from_real(x)))
 
     put_str(*self, key: string, s: string) = self.members.push(Member(key, Str(s)))
 

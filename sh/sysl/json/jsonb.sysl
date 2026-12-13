@@ -1,0 +1,160 @@
+module sh.sysl.json
+
+import sysl.buf.{Buf, buf}
+import sysl.slices.sort_by
+import sysl.text.{StrBuilder, str_builder}
+
+// What a database's `jsonb` does to a document, and the value equality SQL/JSON compares with.
+//
+// **These are views of the one `Json` tree, not a second value model.** PostgreSQL's `jsonb` keeps an
+// object's last member of a name and stores the members ordered by the name's length in bytes, then
+// by its bytes; it prints `", "` between items and `": "` after a name. A program holding `jsonb` reads
+// a document with `parse`, normalises it with `jsonb_of`, and prints it with `jsonb_text` -- and the
+// checks a SQL `json` type adds on top (a name written twice, a string holding U+0000) are
+// `duplicate_key` and `holds_nul`, so the policy stays the database's.
+
+/** `j` with every object as `jsonb` stores it: the last member of each name kept, the members ordered
+ * by the name's length in bytes and then by its bytes. Arrays keep their order.
+ */
+jsonb_of(j: Json) -> Json = j match
+    Arr(items) ->
+        val out = buf[Json]()
+
+        for i in 0..<items.len() do out.push(jsonb_of(items[i]))
+
+        Arr(out)
+    Obj(members) ->
+        var placed = buf[Placed]()
+
+        for i in 0..<members.len() do placed.push(Placed(Member(members[i].key, jsonb_of(members[i].value)), i))
+
+        sort_by(placed.view_mut(), (a, b) -> key_less(a, b))
+
+        val out = buf[Member]()
+
+        for i in 0..<placed.len()
+            if i + 1 < placed.len() && placed[i + 1].member.key == placed[i].member.key then continue
+
+            out.push(placed[i].member)
+
+        Obj(out)
+    _ -> j
+
+/** A member with its place among its object's members, which breaks ties when they are sorted. */
+private struct Placed
+    member: Member
+    place: usize
+
+private key_less(a: Placed, b: Placed) -> bool
+    if a.member.key.len != b.member.key.len then return a.member.key.len < b.member.key.len
+    if a.member.key != b.member.key then return a.member.key < b.member.key
+
+    a.place < b.place
+
+/** `j` in the text form PostgreSQL prints `jsonb` in: `", "` between elements and members, `": "`
+ * after a name, numbers in their exact text form, strings escaped as `quoted` escapes them.
+ */
+jsonb_text(j: Json) -> string
+    var out = str_builder()
+
+    jsonb_write(j, &out)
+    out.finish()
+
+private jsonb_write(j: Json, out: *StrBuilder)
+    j match
+        Arr(items) ->
+            out.push("[")
+
+            for i in 0..<items.len()
+                if i > 0 then out.push(", ")
+
+                jsonb_write(items[i], out)
+
+            out.push("]")
+        Obj(members) ->
+            out.push("{")
+
+            for i in 0..<members.len()
+                if i > 0 then out.push(", ")
+
+                out.push(quoted(members[i].key))
+                out.push(": ")
+                jsonb_write(members[i].value, out)
+
+            out.push("}")
+        _ -> out.push(j.to_string())
+
+/** The first name some object in `j` holds twice, depth first, or `None`. */
+duplicate_key(j: Json) -> Option[string]
+    j match
+        Arr(items) ->
+            for i in 0..<items.len()
+                val d = duplicate_key(items[i])
+
+                if d.is_some() then return d
+        Obj(members) ->
+            for i in 0..<members.len()
+                for k in 0..<i
+                    if members[k].key == members[i].key then return Some(members[i].key)
+
+                val d = duplicate_key(members[i].value)
+
+                if d.is_some() then return d
+        _ -> ()
+
+    None
+
+/** Whether some string or name in `j` holds U+0000, which JSON can write (`"\u0000"`) and a SQL text
+ * type cannot store.
+ */
+holds_nul(j: Json) -> bool = j match
+    Str(s) -> has_nul(s)
+    Arr(items) ->
+        for i in 0..<items.len()
+            if holds_nul(items[i]) then return true
+
+        false
+    Obj(members) ->
+        for i in 0..<members.len()
+            if has_nul(members[i].key) || holds_nul(members[i].value) then return true
+
+        false
+    _ -> false
+
+private has_nul(s: string) -> bool
+    for b in s.bytes
+        if b == 0 then return true
+
+    false
+
+private[json] json_same(a: Json, b: Json) -> bool
+    if a.is_number() && b.is_number()
+        return a.as_decimal() match
+            Some(x) -> b.as_decimal() match
+                Some(y) -> x.same(y)
+                None -> false
+            None -> false
+
+    a match
+        Null -> b.is_null()
+        Bool(x) -> b.as_bool() == Some(x)
+        Str(x) -> b.as_str() == Some(x)
+        Arr(xs) -> b match
+            Arr(ys) ->
+                if xs.len() != ys.len() then return false
+
+                for i in 0..<xs.len()
+                    if !json_same(xs[i], ys[i]) then return false
+
+                true
+            _ -> false
+        Obj(xs) -> b match
+            Obj(ys) ->
+                if xs.len() != ys.len() then return false
+
+                for i in 0..<xs.len()
+                    if xs[i].key != ys[i].key || !json_same(xs[i].value, ys[i].value) then return false
+
+                true
+            _ -> false
+        _ -> false

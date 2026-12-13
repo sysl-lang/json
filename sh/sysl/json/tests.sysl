@@ -41,6 +41,13 @@ private shown(text: string) -> string
 
 private value_of(text: string) -> Json = read(text).unwrap()
 
+private times(s: string, count: usize) -> string
+    var b = str_builder()
+
+    for _ in 0..<count do b.push(s)
+
+    b.finish()
+
 // -- the shapes -----------------------------------------------------------------------------------
 
 @test
@@ -75,9 +82,11 @@ a_number_keeps_the_shape_it_was_written_in()
     assert(value_of("1").as_int() == Some(1), "a whole number is an Int")
     assert(value_of("1").as_real() == Some(1.0), "and widens on request")
     assert(value_of("1.0").as_int() == None, "a fraction is not an Int, however round")
-    assert(value_of("1.0").as_real() == Some(1.0), "it is a Real")
-    assert(value_of("1e3").as_int() == None, "an exponent makes it a Real too")
-    assert(value_of("1e3").as_real() == Some(1000.0), "worth 1000")
+    assert(value_of("1.0").as_real() == Some(1.0), "it is a Dec")
+    assert_eq(value_of("1.0").as_decimal().unwrap().to_text(), "1.0")
+    assert(value_of("1e3").as_int() == Some(1000), "an exponent moves the point, and 1e3 is whole")
+    assert(value_of("1.5e-2").as_int() == None, "while 1.5e-2 is not")
+    assert_eq(shown("1.5e-2"), "0.015")
     assert(value_of("9007199254740993").as_int() == Some(9007199254740993),
         "past 2^53, which a reader with only floats cannot hold")
 end a_number_keeps_the_shape_it_was_written_in
@@ -136,26 +145,27 @@ a_big_past_every_finite_real_still_reads_and_still_widens()
     assert(to_bigint(value_of(huge)).is_some(), "while the value itself is exact")
 end a_big_past_every_finite_real_still_reads_and_still_widens
 
-// A fraction or an exponent is a `Real` however large the value, which is the line the reader drew
-// before this variant existed and did not move: `1e30` is a float's way of writing a number and
-// `1000000000000000000000000000000` is not.
+// An exponent is read exactly, as SQL's `numeric` reads it: `1e30` is the whole number it names, so it
+// is the same `Big` the thirty-one digits are, and `1.0e30` keeps no fraction digit either.
 @test
-a_large_number_written_as_a_float_is_still_a_real()
-    assert_eq(shown("1e30"), "1e+30")
-    assert(value_of("1e30").as_big() == None, "an exponent is a Real, however large")
-    assert(value_of("1e30").as_int() == None, "and not an Int either")
+a_large_number_written_with_an_exponent_is_exact()
+    assert_eq(shown("1e30"), "1000000000000000000000000000000")
+    assert_eq(value_of("1e30").as_big(), Some("1000000000000000000000000000000"))
+    assert(value_of("1e30") == value_of("1000000000000000000000000000000"), "the same value and text")
     assert(value_of("1000000000000000000000000000000").as_real() == Some(1.0e30),
         "a Big widens on request, rounded the way every reader with only floats rounds")
-end a_large_number_written_as_a_float_is_still_a_real
+end a_large_number_written_with_an_exponent_is_exact
 
 // Equality is about two documents saying the same thing, so it reaches the digits and stops at the
-// variant boundary -- the same answer the `Int`/`Real` split has always given.
+// variant boundary -- the same answer the `Int`/`Dec` split has always given.
 @test
 two_large_numbers_are_equal_when_their_digits_are()
     assert(value_of("10000000000000000000") == value_of("10000000000000000000"), "the same digits")
     assert(value_of("10000000000000000000") != value_of("10000000000000000001"), "and not others")
-    assert(value_of("10000000000000000000") != value_of("1.0e19"), "a Big is not a Real")
-    assert(value_of("1") != value_of("1.0"), "as an Int is not a Real")
+    assert(value_of("10000000000000000000") != value_of("10000000000000000000.0"), "a Big is not a Dec")
+    assert(value_of("1") != value_of("1.0"), "as an Int is not a Dec")
+    assert(value_of("1.0") != value_of("1.00"), "and two scales are two texts")
+    assert(value_of("1") .same(value_of("1.00")), "though the values are the same")
 
 // The three narrowings are about the shape of the run, so they are answered before its size is: a
 // number that overflows AND has an underscore in it is refused for the underscore.
@@ -179,7 +189,7 @@ a_large_number_converts_to_and_from_a_bigint()
     assert_eq(to_string(big), "123456789012345678901234567890")
     assert_eq(to_string(big + from_int(1)), "123456789012345678901234567891")
     assert_eq(to_string(to_bigint(value_of("-7")).expect("an Int converts too")), "-7")
-    assert(to_bigint(value_of("1.5")) == None, "a Real does not")
+    assert(to_bigint(value_of("1.5")) == None, "a Dec does not")
     assert(to_bigint(value_of("\"12\"")) == None, "and neither does a string of digits")
     assert_eq(from_bigint(pow(from_int(10), 30)).to_string(),"1000000000000000000000000000000")
     assert_eq(from_bigint(from_int(5)).to_string(),"5")
@@ -346,7 +356,7 @@ equality_is_about_two_documents_saying_the_same_thing()
     assert(value_of("[1,2]") != value_of("[2,1]"), "order counts in an array")
     assert(value_of("{\"a\":1,\"b\":2}") != value_of("{\"b\":2,\"a\":1}"), "and in an object")
     assert(value_of("[1]") != value_of("[1,1]"), "so does length")
-    assert(Int(1) != Real(1.0), "`1` and `1.0` are two different texts")
+    assert(Int(1) != from_real(1.0), "`1` and `1.0` are two different texts")
     assert(Null != Bool(false), "and null is not false")
     assert(Str("1") != Int(1), "nor is a string its digits")
 end equality_is_about_two_documents_saying_the_same_thing
@@ -515,30 +525,51 @@ end an_error_names_where_the_bracket_opened
 // number. These are the values that say the shortest-round-trip rule is doing its job.
 @test
 a_float_is_written_as_the_shortest_text_that_reads_back()
-    assert_eq(Real(0.1).to_string(), "0.1")
-    assert_eq(Real(1.0 / 3.0).to_string(), "0.3333333333333333")
-    assert_eq(Real(1.0e300).to_string(), "1e+300")
-    assert_eq(Real(0.0).to_string(), "0.0")
-    assert_eq(Real(-0.0).to_string(), "-0.0")
-    assert(value_of(Real(1.0 / 3.0).to_string()).as_real() == Some(1.0 / 3.0), "and it reads back exactly")
+    assert_eq(from_real(0.1).to_string(), "0.1")
+    assert_eq(from_real(1.0 / 3.0).to_string(), "0.3333333333333333")
+    assert_eq(from_real(1.5e-7).to_string(), "0.00000015")
+    assert_eq(from_real(0.0).to_string(), "0.0")
+    assert_eq(from_real(-0.0).to_string(), "0.0")
+    assert(value_of(from_real(1.0 / 3.0).to_string()).as_real() == Some(1.0 / 3.0), "and it reads back exactly")
+    assert(value_of(from_real(0.1).to_string()) == from_real(0.1), "as the same value")
 end a_float_is_written_as_the_shortest_text_that_reads_back
 
-// The two numeric variants are only worth having if a round trip keeps them apart, which is what the
+// The numeric variants are only worth having if a round trip keeps them apart, which is what the
 // trailing `.0` is for.
 @test
 a_float_with_no_fraction_keeps_its_point()
-    assert_eq(Real(1.0).to_string(), "1.0")
-    assert_eq(Real(-2.0).to_string(), "-2.0")
-    assert(value_of(Real(1.0).to_string()).as_int() == None, "so it does not read back as an integer")
-    assert_eq(shown("1E+2"), "100.0")
+    assert_eq(from_real(1.0).to_string(), "1.0")
+    assert_eq(from_real(-2.0).to_string(), "-2.0")
+    assert_eq(from_real(1.0e20).to_string(), "100000000000000000000.0")
+    assert(value_of(from_real(1.0).to_string()).as_int() == None, "so it does not read back as an integer")
+    assert(value_of(from_real(1.0).to_string()) == from_real(1.0), "it reads back as the same Dec")
+    assert_eq(shown("1E+2"), "100")
 
 // JSON's grammar has no spelling for either, so there is nothing to write. `null` is what
-// JavaScript's own `JSON.stringify` writes, and a legal document can produce one by overflowing.
+// JavaScript's own `JSON.stringify` writes.
 @test
-a_number_with_no_finite_value_is_written_null()
-    assert_eq(shown("1e400"), "null")
-    assert_eq(shown("-1e400"), "null")
-    assert_eq(shown("1e-400"), "0.0")
+a_float_with_no_finite_value_is_null()
+    assert(from_real(1.0 / 0.0).is_null(), "an infinity")
+    assert(from_real(-1.0 / 0.0).is_null(), "a negative one")
+    assert(from_real(0.0 / 0.0).is_null(), "a NaN")
+
+// A document's numbers are exact, so a huge exponent is a number the reader would have to build every
+// digit of. Past SQL `numeric`'s limits it is refused; at them it is read.
+@test
+a_number_past_the_exact_limits_is_refused()
+    assert_eq(shown("1e400").len, 401)
+    assert_eq(shown("1e-400"), "0." + times("0", 399) + "1")
+    assert_eq(shown("1e131071").len, 131072)
+    assert_eq(shown("1e131072"), "error: a number is past the digits an exact decimal holds")
+    assert_eq(shown("-1e999999999"), "error: a number is past the digits an exact decimal holds")
+    assert_eq(shown("1e-16383"), "0." + times("0", 16382) + "1")
+    assert_eq(shown("1e-16384"), "error: a number is past the digits an exact decimal holds")
+    assert_eq(shown("0e-16383").len, 16385)
+    assert_eq(shown("0e999999999"), "0")
+    assert_eq(shown("-0"), "0")
+    assert_eq(shown("-0.0"), "0.0")
+    assert_eq(shown("123456789012345678901234.5"), "123456789012345678901234.5")
+    assert_eq(shown("-123456789012345678901234.50e1"), "-1234567890123456789012345.0")
 
 // JSON's whitespace is four bytes, and C's `isspace` takes six.
 @test

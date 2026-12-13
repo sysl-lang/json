@@ -36,9 +36,17 @@ struct Member
  * is where an identifier or a timestamp in milliseconds lives, and carrying every number as a `long`
  * cannot represent `0.5` at all -- nor `10^30`, which a program whose integers are arbitrary
  * precision writes without thinking about it and every JavaScript host reads back. So `Int` is a
- * whole number that fits a `long`, `Real` is anything written with a fraction or an exponent, `Big`
- * is a whole number past what a `long` holds in either direction, and a caller that does not care
- * asks `as_real`.
+ * whole number that fits a `long`, `Big` is a whole number past what a `long` holds in either
+ * direction, `Dec` is a number with digits after its point, and a caller that does not care asks
+ * `as_real` (or `as_decimal`, which is exact for all three).
+ *
+ * **`Dec` is exact, and keeps its display scale**: `0.10` is ten hundredths written with two
+ * fraction digits, not the nearest binary float, so a document holding money or a database's
+ * `numeric` round-trips to the last digit, and `1.0` and `1.00` stay two texts. The reading is SQL
+ * `numeric`'s: an exponent moves the point and the scale never drops below zero, so `1e3` reads as
+ * `Int(1000)` and `1.5e-2` as `Dec(0.015)`. **The reader never answers `Dec` with a scale of zero**,
+ * for the reason it never answers `Big` where an `Int` would do: a value prints as its text, and the
+ * text must read back as the same variant.
  *
  * **`Big` carries the digits rather than a `BigInt`**, because a document is text and what this
  * package owes is the text back: the digits round-trip exactly, cost one string, and ask nothing of
@@ -55,7 +63,7 @@ enum Json
     Bool(b: bool)
     Int(n: long)
     Big(digits: string)
-    Real(x: real)
+    Dec(d: Decimal)
     Str(s: string)
     Arr(items: Buf[Json])
     Obj(members: Buf[Member])
@@ -73,7 +81,7 @@ enum Json
     is_number(self) -> bool = self match
         Int(_) -> true
         Big(_) -> true
-        Real(_) -> true
+        Dec(_) -> true
         _ -> false
 
     is_str(self) -> bool = self.as_str().is_some()
@@ -125,12 +133,42 @@ enum Json
      * is not a number.
      */
     as_real(self) -> Option[real] = self match
-        Real(x) -> Some(x)
+        Dec(d) -> Some(d.to_real())
         Int(n) -> Some(real(n))
         Big(d) -> parse_real(d) match
             Ok(x) -> Some(x)
             Err(_) -> None
         _ -> None
+
+    /** The number this is as an exact decimal, whichever variant carries it: an `Int` or a `Big` at
+     * scale zero, a `Dec` as it is. `None` for every other shape, and for a hand-built `Big` whose
+     * digits are not a number.
+     */
+    as_decimal(self) -> Option[Decimal] = self match
+        Int(n) -> Some(decimal_of_long(n))
+        Big(d) -> parse_decimal(d) match
+            Ok(x) -> Some(x)
+            Err(_) -> None
+        Dec(d) -> Some(d)
+        _ -> None
+
+    /** The name SQL/JSON's `.type()` gives the shape: `null`, `boolean`, `number`, `string`, `array`
+     * or `object`.
+     */
+    type_name(self) -> string = self match
+        Null -> "null"
+        Bool(_) -> "boolean"
+        Str(_) -> "string"
+        Arr(_) -> "array"
+        Obj(_) -> "object"
+        _ -> "number"
+
+    /** Whether the two are the same value, which `==` is not: numbers compare by value across the
+     * numeric variants and whatever their scales (`1`, `1.0` and `1.00` are the same), strings by
+     * their bytes, arrays element by element and objects member by member in order. This is SQL/JSON's
+     * and `jsonb`'s equality; `==` is the document's.
+     */
+    same(self, other: Json) -> bool = json_same(self, other)
 
     as_str(self) -> Option[string] = self match
         Str(s) -> Some(s)
@@ -188,7 +226,8 @@ impl Eq for Member
 
 /** Two values are equal when they are the same shape holding equal things.
  *
- * **The numeric variants do not meet**, so `Int(1)` and `Real(1.0)` are not equal. That reads oddly
+ * **The numeric variants do not meet**, so `Int(1)` and `Dec(1.0)` are not equal, and two `Dec`s are
+ * equal only at the same scale. That reads oddly
  * beside `1 == 1.0` in the language and it is the only defensible answer here: this equality is
  * about two *documents* saying the same thing, and `1` and `1.0` are two different texts that a
  * round trip has to keep apart. A caller comparing numbers regardless of how they were written has
@@ -216,8 +255,8 @@ impl Eq for Json
             Big(a) -> rhs match
                 Big(b) -> a == b
                 _ -> false
-            Real(a) -> rhs match
-                Real(b) -> a == b
+            Dec(a) -> rhs match
+                Dec(b) -> a == b
                 _ -> false
             Str(a) -> rhs match
                 Str(b) -> a == b

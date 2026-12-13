@@ -1,0 +1,190 @@
+module sh.sysl.json
+@tests
+
+import sh.sysl.parsing.source_of
+import sysl.text.str_builder
+
+// The `jsonb` view of a document and SQL/JSON's value equality, and the exact `Decimal` under `Dec`.
+// The `jsonb` cases are PostgreSQL 17's behaviour; a database's `json` type refuses a name written
+// twice and a string holding U+0000, which `duplicate_key` and `holds_nul` find.
+
+private doc(text: string) -> Json = parse(source_of("t.json", text)).unwrap()
+
+/** `text` as `jsonb` prints it, or "refused". */
+private jsonb(text: string) -> string = parse(source_of("t.json", text)) match
+    Ok(j) -> jsonb_text(jsonb_of(j))
+    Err(_) -> "refused"
+
+private repeat(s: string, count: usize) -> string
+    var b = str_builder()
+
+    for _ in 0..<count do b.push(s)
+
+    b.finish()
+
+private dec(text: string) -> Decimal = parse_decimal(text).unwrap()
+
+@test
+json_values_print_as_postgresql_prints_jsonb()
+    assert_eq(jsonb("null"), "null")
+    assert_eq(jsonb(" true "), "true")
+    assert_eq(jsonb("false"), "false")
+    assert_eq(jsonb("[1,2,[]]"), "[1, 2, []]")
+    assert_eq(jsonb("{\"a\":1,\"b\":{}}"), "{\"a\": 1, \"b\": {}}")
+    assert_eq(jsonb("\"a\\u0001\\n\\\"\""), "\"a\\u0001\\n\\\"\"")
+    assert_eq(jsonb("[]"), "[]")
+    assert_eq(jsonb("{}"), "{}")
+
+@test
+json_numbers_keep_their_display_scale()
+    assert_eq(jsonb("1.10"), "1.10")
+    assert_eq(jsonb("-0"), "0")
+    assert_eq(jsonb("1e2"), "100")
+    assert_eq(jsonb("1.5E-2"), "0.015")
+    assert_eq(jsonb("123456789012345678901234567890"), "123456789012345678901234567890")
+    assert_eq(jsonb("0.000"), "0.000")
+
+@test
+jsonb_objects_keep_the_last_duplicate_and_order_keys_by_length()
+    assert_eq(jsonb("{\"bb\":1,\"a\":2,\"aa\":3,\"a\":4}"), "{\"a\": 4, \"aa\": 3, \"bb\": 1}")
+    assert_eq(jsonb("{\"b\":1,\"a\":2,\"b\":3}"), "{\"a\": 2, \"b\": 3}")
+    assert_eq(jsonb("{\"a\":1,\"a\":2,\"a\":3}"), "{\"a\": 3}")
+    assert_eq(jsonb("[{\"b\":1,\"a\":{\"d\":1,\"c\":2}}]"), "[{\"a\": {\"c\": 2, \"d\": 1}, \"b\": 1}]")
+    assert_eq(jsonb("{\"\":1,\"é\":2,\"z\":3}"), "{\"\": 1, \"z\": 3, \"é\": 2}")
+
+@test
+json_objects_keep_their_order_and_a_duplicate_is_found()
+    assert_eq(doc("{\"bb\":1,\"a\":2}").to_string(), "{\"bb\":1,\"a\":2}")
+    assert_eq(duplicate_key(doc("{\"a\":1,\"a\":2}")), Some("a"))
+    assert_eq(duplicate_key(doc("{\"a\":1,\"b\":2}")), None)
+    assert_eq(duplicate_key(doc("[1,{\"x\":{\"y\":1,\"y\":2}}]")), Some("y"))
+    assert_eq(duplicate_key(doc("[{\"a\":1},{\"a\":2}]")), None)
+    assert_eq(duplicate_key(doc("7")), None)
+
+@test
+json_values_that_are_not_json_are_refused()
+    for text in ["", "nul", "[1,]", "[1 2]", "{\"a\" 1}", "{1:2}", "01", "1.", ".5", "1e", "+1", "\"a", "[", "{", "1 2", "'a'", "\"\t\""]
+        assert_eq(jsonb(text), "refused", text)
+
+@test
+a_json_string_holding_u_0000_is_found()
+    assert(holds_nul(doc("\"a\\u0000b\"")), "in a string")
+    assert(holds_nul(doc("{\"a\\u0000\":1}")), "in a name")
+    assert(holds_nul(doc("[[\"\\u0000\"]]")), "nested")
+    assert(!holds_nul(doc("[\"a\", {\"b\": \"c\"}]")), "and not where there is none")
+
+@test
+json_nesting_up_to_the_limit_is_read_and_past_it_refused()
+    val n: usize = 128
+
+    assert_eq(jsonb(repeat("[", n) + "1" + repeat("]", n)), repeat("[", n) + "1" + repeat("]", n))
+    assert_eq(jsonb(repeat("[", n + 1) + repeat("]", n + 1)), "refused")
+    assert_eq(jsonb(repeat("{\"a\":", n + 1) + "1" + repeat("}", n + 1)), "refused")
+
+@test
+json_sameness_compares_numbers_by_value()
+    val a = doc("[1.0, {\"a\": \"x\"}]")
+    val b = doc("[1, {\"a\": \"x\"}]")
+    val c = doc("[1, {\"a\": \"y\"}]")
+
+    assert(a.same(b))
+    assert(a != b, "while == keeps the texts apart")
+    assert(!a.same(c))
+    assert(!doc("1").same(doc("\"1\"")))
+    assert(!doc("[1]").same(doc("[1, 2]")))
+    assert(doc("1e30").same(doc("1000000000000000000000000000000.000")), "a Big and a Dec")
+    assert(doc("-5").same(doc("-5.0")))
+    assert(!doc("-5").same(doc("5")))
+    assert(doc("null").same(doc("null")))
+    assert(!doc("null").same(doc("false")))
+    assert(!doc("{\"a\":1}").same(doc("{\"b\":1}")))
+    assert(!Big("x").same(Big("x")), "a hand-built Big that is not a number is the same as nothing")
+
+@test
+json_type_names()
+    assert_eq(doc("null").type_name(), "null")
+    assert_eq(doc("true").type_name(), "boolean")
+    assert_eq(doc("1").type_name(), "number")
+    assert_eq(doc("1.5").type_name(), "number")
+    assert_eq(doc("1e30").type_name(), "number")
+    assert_eq(doc("\"\"").type_name(), "string")
+    assert_eq(doc("[]").type_name(), "array")
+    assert_eq(doc("{}").type_name(), "object")
+
+// ---- Decimal
+
+@test
+a_decimal_reads_as_numeric_reads()
+    assert_eq(dec("1.50").to_text(), "1.50")
+    assert_eq(dec("1.5e3").to_text(), "1500")
+    assert_eq(dec("1e-3").to_text(), "0.001")
+    assert_eq(dec("-0.5").to_text(), "-0.5")
+    assert_eq(dec("+7").to_text(), "7")
+    assert_eq(dec("007.10").to_text(), "7.10")
+    assert_eq(dec("1.25E+1").to_text(), "12.5")
+    assert_eq(dec("12.5e-1").to_text(), "1.25")
+    assert_eq(dec("0").to_text(), "0")
+
+@test
+zero_has_no_sign_and_keeps_its_scale()
+    assert_eq(dec("-0").to_text(), "0")
+    assert(!dec("-0.00").negative)
+    assert_eq(dec("-0.00").to_text(), "0.00")
+    assert_eq(dec("0e5").to_text(), "0")
+    assert_eq(dec("0.0e-2").to_text(), "0.000")
+    assert(dec("0.00").is_zero())
+    assert_eq(dec("0").neg(), dec("0"))
+
+@test
+a_text_that_is_not_a_decimal_is_a_syntax_error()
+    for text in ["", "-", "+", ".5", "1.", "1e", "1e+", "1x", "1.5.5", " 1", "1 ", "--1", "e5", "0x10", "1_000", "NaN", "inf"]
+        assert(parse_decimal(text) == Err(DecimalError.Syntax), text)
+
+@test
+a_decimal_past_numerics_limits_is_out_of_range()
+    assert(parse_decimal("1e131071").is_ok(), "131072 digits before the point")
+    assert(parse_decimal("1e131072") == Err(DecimalError.OutOfRange), "one more")
+    assert(parse_decimal("9.9e131071").is_ok(), "99 and 131070 zeros is 131072 digits")
+    assert(parse_decimal("9.9e131072") == Err(DecimalError.OutOfRange), "and one more is past")
+    assert(parse_decimal("0.00099e131075").is_ok(), "leading zeros of the fraction do not count")
+    assert(parse_decimal("1e-16383").is_ok(), "16383 digits after the point")
+    assert(parse_decimal("1e-16384") == Err(DecimalError.OutOfRange), "one more")
+    assert(parse_decimal("0e-16384") == Err(DecimalError.OutOfRange), "even for zero")
+    assert(parse_decimal("0e99999999999999999999").is_ok(), "zero at any positive exponent")
+    assert(parse_decimal("1e99999999999999999999") == Err(DecimalError.OutOfRange), "an exponent past every long")
+    assert(parse_decimal("1e-99999999999999999999") == Err(DecimalError.OutOfRange), "in both directions")
+
+@test
+decimals_compare_by_value_and_equal_by_text()
+    assert(dec("1.0") != dec("1.00"), "two scales print differently")
+    assert(dec("1.0").same(dec("1.00")))
+    assert_eq(dec("1.5").compare(dec("1.49")), 1)
+    assert_eq(dec("-1.5").compare(dec("-1.49")), -1)
+    assert_eq(dec("-0.1").compare(dec("0")), -1)
+    assert_eq(dec("0").compare(dec("-0.0")), 0)
+    assert_eq(dec("10").compare(dec("9.999")), 1)
+    assert_eq(dec("0.001").compare(dec("0.01")), -1)
+    assert_eq(dec("123456789012345678901234567890").compare(dec("123456789012345678901234567891")), -1)
+    assert_eq(dec("2").compare(dec("2")), 0)
+
+@test
+a_decimal_converts_to_long_and_real_where_it_can()
+    assert_eq(dec("9223372036854775807").to_long(), Some(9223372036854775807))
+    assert_eq(dec("9223372036854775808").to_long(), None)
+    assert_eq(dec("-9223372036854775808").to_long(), Some(-9223372036854775807 - 1))
+    assert_eq(dec("-9223372036854775809").to_long(), None)
+    assert_eq(dec("18446744073709551616").to_long(), None)
+    assert_eq(dec("1.0").to_long(), None)
+    assert_eq(dec("0").to_long(), Some(0))
+    assert(dec("0.1").to_real() == 0.1)
+    assert(dec("-2.5e2").to_real() == -250.0)
+    assert_eq(decimal_of_long(-9223372036854775807 - 1).to_text(), "-9223372036854775808")
+    assert_eq(decimal_of_long(0).to_text(), "0")
+
+@test
+every_number_reads_as_the_decimal_as_decimal_answers()
+    assert_eq(doc("5").as_decimal(), Some(dec("5")))
+    assert_eq(doc("-5.50").as_decimal(), Some(dec("-5.50")))
+    assert_eq(doc("99999999999999999999").as_decimal(), Some(dec("99999999999999999999")))
+    assert_eq(doc("\"5\"").as_decimal(), None)
+    assert_eq(Big("nope").as_decimal(), None)

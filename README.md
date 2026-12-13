@@ -14,11 +14,18 @@ the three places JSON is *narrower* than the readers underneath it.
 ```
 sh/sysl/json/
     json.sysl       the value, its accessors, and what makes two of them equal
+    decimal.sysl    the exact decimal a number with a fraction is held in
     read.sysl       a document into a value, or the first thing wrong with it
     write.sysl      a value back out, compactly or laid out for a person
     build.sysl      an array and an object assembled a piece at a time
+    jsonb.sysl      what a database's jsonb does to a document, and value equality
     tests.sysl      what all of it claims, run by `sysl test .`
-package.hocon       who this package is, and what it needs of the machine
+    jsonb_tests.sysl
+    path/
+        path.sysl   the SQL/JSON path language: read, and printed back canonically
+        path_tests.sysl
+tests/jsonpath/     PostgreSQL 17's jsonpath regression results, under its licence
+sysl.hocon          who this package is, and what it needs of the machine
 ```
 
 The module is **`sh.sysl.json`**, and the three directories are that name: a dotted module name
@@ -31,14 +38,14 @@ Name it in your project's `package.hocon` and `sysl build` fetches it:
 
 ```hocon
 dependencies {
-  json { git = "github.com/sysl-lang/json", version = "0.2.6" }
+  json { git = "github.com/sysl-lang/json", version = "0.3.0" }
 }
 ```
 
-Naming this one is enough to reach `sh.sysl.parsing` as well, since imports are transitive — which a
-caller needs, because `parse` takes a `Source` and answers with a `Diagnostic`.
+Naming this one is enough to reach `sh.sysl.parsing` and `sh.sysl.regex` as well, since imports are
+transitive — which a caller needs, because `parse` takes a `Source` and answers with a `Diagnostic`.
 
-It needs sysl 0.0.79 or newer, for the reason `package.hocon` gives.
+It needs sysl 0.20.0 or newer, which `regex` 0.1.0 is built for.
 
 ## Reading
 
@@ -79,7 +86,7 @@ enum Json
     Bool(b: bool)
     Int(n: long)
     Big(digits: string)
-    Real(x: real)
+    Dec(d: Decimal)
     Str(s: string)
     Arr(items: Buf[Json])
     Obj(members: Buf[Member])
@@ -90,9 +97,23 @@ says nothing about storage, so a reader has to choose and no one choice is right
 carrying everything as a `real` loses the exact value of an integer past 2⁵³, which is where an
 identifier or a millisecond timestamp lives, and carrying everything as a `long` cannot represent
 `0.5` — nor `10³⁰`, which a program whose integers are arbitrary precision writes without thinking
-about it and every JavaScript host reads back. A whole number that fits a `long` is an `Int`,
-anything written with a fraction or an exponent is a `Real`, a whole number past a `long` in either
-direction is a `Big`, and a caller that does not care asks `as_real`.
+about it and every JavaScript host reads back. A whole number that fits a `long` is an `Int`, a whole
+number past a `long` in either direction is a `Big`, a number with digits after its point is a `Dec`,
+and a caller that does not care asks `as_real` (or `as_decimal`, which is exact for all three).
+
+**A `Dec` is exact and keeps its display scale** (since 0.3.0; it replaced `Real(x: real)`). `0.10` is
+ten hundredths written with two fraction digits, not the nearest binary float, so money and a
+database's `numeric` round-trip to the last digit and `1.0` and `1.00` stay two texts. Numbers read
+the way SQL's `numeric` reads them: an exponent moves the point and the scale never drops below zero,
+so `1e3` is `Int(1000)` and `1.5e-2` is `Dec(0.015)`; a number past `numeric`'s limits (131,072
+digits before the point, 16,383 after) is refused rather than built digit by digit. A float goes in
+through `from_real`, which takes the shortest decimal that reads back as the same float and keeps a
+`.0` on a whole one; a NaN or an infinity is `Null`.
+
+**`same` is value equality, `==` is the document's**: `doc("1").same(doc("1.00"))` while the two are
+not `==`. `jsonb_of` and `jsonb_text` give PostgreSQL's `jsonb` view of a document — the last member
+of a name kept, members ordered by name length then bytes, printed with `", "` and `": "` — and
+`duplicate_key` and `holds_nul` find what a SQL `json` type refuses.
 
 **A `Big` carries the digits rather than a `BigInt`**, because a document is text and what this
 package owes is the text back: the digits round-trip exactly, cost one string, and ask nothing of a
@@ -155,8 +176,9 @@ println(pretty(doc, 2))
 **A float is written as the shortest text that reads back as the same value.** `x.to_string()` is `%g` at
 six significant digits, which would write a third as `0.333333` — a different number, in a format
 whose whole job is carrying the value somewhere else. A float with no fraction keeps a `.0`, so that
-`Real(1.0)` does not read back as `Int(1)`; a NaN or an infinity is written `null`, which is what
-JavaScript's own `JSON.stringify` does and the only thing JSON's grammar leaves available.
+`from_real(1.0)` does not read back as `Int(1)`; a NaN or an infinity becomes `null`, which is what
+JavaScript's own `JSON.stringify` does and the only thing JSON's grammar leaves available. A `Dec`
+is written as its exact digits, so whatever was read is written back unchanged.
 
 ## Building
 
@@ -207,7 +229,42 @@ What it still asks for is a heap — `requires { heap = true }` — because a do
 known until it has been read. So this is JSON on a board that already links an allocator, which is
 the ordinary case: the Pico SDK carries newlib, as do FreeRTOS and Zephyr applications.
 
+## SQL/JSON path
+
+`sh.sysl.json.path` reads the SQL/JSON path language of ISO/IEC 9075-2 (features T811–T840) as
+PostgreSQL 17 implements it, and prints a path back in PostgreSQL's canonical form:
+
+```sysl
+import sh.sysl.json.path.parse_json_path
+
+main()
+    parse_json_path("$.items[*] ? (@.price > 10.50 && @.tag like_regex \"^a\" flag \"i\")") match
+        Ok(p) -> println(p.to_text())   // $."items"[*]?(@."price" > 10.50 && @."tag" like_regex "^a" flag "i")
+        Err(e) -> println(e.to_string())   // <message> at offset <n>
+```
+
+A path reads into a typed tree (`JsonPath`, `JpExpr`, `JpStep`), and `parse_json_path(p.to_text())`
+gives back a tree equal to `p`. Number literals are exact `Decimal`s with their display scale, so
+`1.0` and `1.00` are different literals; hexadecimal, octal and binary integers of any length are
+exact. A `like_regex` pattern is compiled with [`regex`](https://github.com/sysl-lang/regex) when it is
+read, under the options PostgreSQL derives from its flags.
+
+A bad path is a `JsonPathError` with the byte `offset` of the token at fault and a stable `reason`:
+`empty`, `syntax_error`, `trailing_junk`, `bad_number`, `number_out_of_range`, `bad_escape`,
+`nul_character`, `unterminated_string`, `unterminated_comment`, `too_deep`, `level_out_of_range`,
+`bad_decimal_arguments`, `current_outside_filter`, `last_outside_subscript`, `bad_regex_flag` or
+`unsupported_regex_flag`. A pattern that does not compile carries the `regex` package's `RegexError`
+in `regex` (`is_regex()` is true), and its reason name is the `reason`.
+
+The tests check every case of PostgreSQL 17's `jsonpath` regression output, vendored in
+`tests/jsonpath/` under the PostgreSQL licence (`tests/jsonpath/POSTGRESQL-COPYRIGHT`), and 3,000
+seeded random paths that must print and read back as the same tree.
+
 ## What is deliberately not here
+
+**No SQL/JSON path evaluator, yet.** A path is read, checked and printed; running one against a
+document (`jsonb_path_query` and its family, the item methods, `like_regex` matching) is the next
+piece of this package.
 
 **No streaming reader.** The whole input has to be one value and trailing text is refused, which is
 what makes this a reader for documents rather than for a stream of them.
@@ -227,4 +284,5 @@ A recursive-descent reader has the machine's stack for a depth limit, and hostil
 
 ## Licence
 
-ISC.
+ISC. `tests/jsonpath/jsonpath.out` is PostgreSQL's, under the PostgreSQL licence in
+`tests/jsonpath/POSTGRESQL-COPYRIGHT`; it is test data only and no part of the package.

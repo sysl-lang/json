@@ -175,12 +175,32 @@ private number(p: *Parser) -> Result[Json, Diagnostic]
         return Err(error(here(p), "a number needs digits after its exponent"))
 
     read match
-        Err(LitError.Overflow(_)) -> Ok(Big(text_of(p, span)))
+        Err(LitError.Overflow(_)) -> exact(p, span)
         Err(e) -> Err(error(where(e), e.to_string()))
-        Ok(n) -> Ok(n match
-            Number.Real(x) -> Real(if negative then -x else x)
-            Number.Int(v) -> whole(p, span, v, negative))
+        Ok(n) -> n match
+            Number.Real(_) -> exact(p, span)
+            Number.Int(v) -> Ok(whole(p, span, v, negative))
 end number
+
+// A number written with a fraction or an exponent, or too long for a `ulong`, read exactly -- never
+// through a float. A scale of zero is a whole number, which is an `Int` where a `long` holds it and a
+// `Big` where one does not, so that `1e3` is `Int(1000)` exactly as `1000` is.
+//
+// **This is the one place a well-formed number is refused**: `1e999999` names a value with a million
+// digits, and an exact reader would build every one of them. The limits are SQL `numeric`'s (see
+// `DecimalMaxWhole` and `DecimalMaxScale`), so every number read here is one a database can store.
+private exact(p: *Parser, span: Span) -> Result[Json, Diagnostic]
+    val d = parse_decimal(text_of(p, span)) match
+        Ok(d) -> d
+        Err(_) -> return Err(error(span, "a number is past the digits an exact decimal holds")
+            .with_note(s"at most $DecimalMaxWhole digits before the point and $DecimalMaxScale after it"))
+
+    if d.scale > 0 then return Ok(Dec(d))
+
+    Ok(d.to_long() match
+        Some(n) -> Int(n)
+        None -> Big(d.to_text()))
+end exact
 
 // The one byte the cursor is on, as a span -- which is what a diagnostic underlines when what is
 // wrong is a single character.

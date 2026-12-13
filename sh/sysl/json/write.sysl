@@ -37,7 +37,7 @@ private compact(j: Json, out: *Writer)
         // `long` is still a number, and writing it as a string would be this package changing what
         // the document says.
         Big(d) -> out.write(d.bytes)
-        Real(x) -> out.write(real_text(x).bytes)
+        Dec(d) -> out.write(d.to_text().bytes)
         Str(s) -> quote(s, out)
         Arr(items) ->
             out.write("[".bytes)
@@ -68,7 +68,26 @@ end compact
 // outside one does.
 private write_number[T: Display](out: *Writer, v: T) = v.display(out, FormatSpec(0, -1, false))
 
-// A float as the shortest text that reads back as the same value.
+/** A float as the value a document carries it in: a `Dec` holding the shortest decimal that reads
+ * back as the same float, always with at least one digit after its point -- so `from_real(0.1)` is
+ * `0.1`, `from_real(1.0)` is `1.0` rather than an `Int`, and a third gets the seventeen digits it
+ * needs. A NaN or an infinity is `Null`, and negative zero is zero: a decimal has one zero.
+ *
+ *     o.put("load", from_real(0.25))
+ */
+from_real(x: real) -> Json
+    if !x.is_finite() then return Null
+
+    var sink = byte_sink()
+
+    display_real_shortest(x, &sink, FormatSpec(0, -1, false))
+
+    val d = parse_decimal(from_utf8(sink.text()).unwrap()).unwrap()
+
+    if d.scale > 0 then Dec(d) else Dec(Decimal(d.negative, if d.is_zero() then "0" else d.digits + "0", 1))
+end from_real
+
+// How a float becomes its text, which is what `from_real` reads as a decimal.
 //
 // **`x.to_string()` will not do, and this is the one place the package cannot use the library's rendering.**
 // `str` is `%g` at six significant digits, so a third renders as `0.333333` -- a *different number*,
@@ -79,39 +98,15 @@ private write_number[T: Display](out: *Writer, v: T) = v.display(out, FormatSpec
 // So this asks the library for the shortest rendering that reads back equal, which is the standard
 // shortest-round-trip rule -- and is why `0.1` stays `0.1` while a third gets the digits it needs.
 //
-// **`sysl.display_real_shortest` is that rule, as of 0.0.88**, and this package hand-rolled it until
-// then: a loop over fifteen, sixteen and seventeen significant digits, rendering each and parsing it
-// back. The loop was right and it was also the fourth copy of it in the org, which is what a standard
-// library is for. What stays here is the two things that are JSON's rather than the number's.
+// **`sysl.display_real_shortest` is that rule.** What stays in `from_real` is the two things that are
+// JSON's rather than the number's.
 //
-// **A float with no fraction gets a `.0`**, so that `Real(1.0)` does not render as `1` and read back
-// as `Int(1)`. The two numeric variants are only worth having if a round trip keeps them apart.
+// **A float with no fraction gets a `.0`**, so that `from_real(1.0)` does not render as `1` and read
+// back as `Int(1)`. The numeric variants are only worth having if a round trip keeps them apart.
 //
-// **A NaN or an infinity is written `null`.** JSON's grammar has no spelling for either -- there is
-// nothing to write -- and refusing would mean this renderer could fail, so a document could not be
-// built without handling an error that a document made of ordinary numbers can never raise. `null`
-// is what JavaScript's own `JSON.stringify` writes, so it is also what a reader on the other end
-// expects to see.
-private real_text(x: real) -> string
-    if !x.is_finite() then return "null"
-
-    var sink = byte_sink()
-
-    display_real_shortest(x, &sink, FormatSpec(0, -1, false))
-
-    with_point(from_utf8(sink.text()).unwrap())
-end real_text
-
-// `1` is an integer to a JSON reader and `1.0` is not, so a rendering with neither a point nor an
-// exponent in it gets one.
-private with_point(t: string) -> string
-    val bs = t.bytes
-
-    for i in 0..<bs.len
-        if bs[i] == u8('.') || bs[i] == u8('e') || bs[i] == u8('E') then return t
-
-    t + ".0"
-end with_point
+// **A NaN or an infinity is `null`.** JSON's grammar has no spelling for either, and refusing would
+// mean building a document could fail. `null` is what JavaScript's own `JSON.stringify` writes, so it
+// is also what a reader on the other end expects to see.
 
 /** The value as JSON a person reads: one member or element to a line, indented by `step` spaces per
  * level, with a space after every colon.

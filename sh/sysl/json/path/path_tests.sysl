@@ -502,6 +502,48 @@ a_bad_regular_expression_is_refused_when_read()
             assert(rx.offset <= 16, "an offset within the pattern")
 
 @test
+the_readme_example_prints_as_it_says()
+    check("$.items[*] ? (@.price > 10.50 && @.tag like_regex \"^a\" flag \"i\")",
+        "$.\"items\"[*]?(@.\"price\" > 10.50 && @.\"tag\" like_regex \"^a\" flag \"i\")")
+
+@test
+a_path_error_is_not_a_regex_error_and_says_where()
+    val e = parse_json_path("$ ? (@ == )").unwrap_err()
+
+    assert(!e.is_regex(), "a syntax error is the path's")
+    assert(e.regex.is_none())
+    assert_eq(e.reason, "syntax_error")
+    assert_eq(e.offset, 10)
+    assert_eq(e.to_string(), s"${e.message} at offset 10")
+
+@test
+every_regex_reason_passes_through_with_its_offset()
+    for pattern in ["[a", "a{2,1}", "a\\", "*a", "(a"]
+        val text = "$ ? (@ like_regex " + quoted_for_test(pattern) + ")"
+
+        parse_json_path(text) match
+            Ok(_) -> assert(false, s"'$pattern' compiled")
+            Err(e) ->
+                val rx = e.regex.expect(pattern)
+
+                assert_eq(e.reason, rx.reason.name(), pattern)
+                assert_eq(e.offset, 18, pattern)
+                assert(rx.offset <= pattern.len, pattern)
+
+private quoted_for_test(s: string) -> string
+    var sb = str_builder()
+
+    sb.push("\"")
+
+    for b in s.bytes
+        if b == u8('\\') || b == u8('"') then sb.push("\\")
+
+        sb.push_char(char(b))
+
+    sb.push("\"")
+    sb.finish()
+
+@test
 a_quoted_pattern_is_not_a_regular_expression()
     check("$ ? (@ like_regex \"(\" flag \"q\")", "$?(@ like_regex \"(\" flag \"q\")")
 
