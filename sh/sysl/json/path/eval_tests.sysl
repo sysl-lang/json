@@ -641,6 +641,20 @@ like_regex_predicate()
     assert_eq(q("[\"a\\nb\"]", "$[*] ? (@ like_regex \"a.b\" flag \"s\")"), "\"a\\nb\"")
     assert_eq(q("[1]", "($[0] like_regex \"1\") is unknown"), "true")
 
+// `like_regex` patterns are PostgreSQL AREs, not the regex package's RE2 default: the `\m` and `\M`
+// word edges and `\y` are ARE escapes that RE2's syntax refuses.
+@test
+like_regex_is_an_advanced_regular_expression()
+    assert_eq(q("[\"a b\", \"ab\"]", "$[*] ? (@ like_regex \"\\\\ma\\\\M\")"), "\"a b\"")
+    assert_eq(q("[\"a b\", \"ab\"]", "$[*] ? (@ like_regex \"\\\\ya\\\\y\")"), "\"a b\"")
+
+@test
+like_regex_are_semantics_hold_under_flags()
+    assert_eq(q("[\"A b\", \"Ab\"]", "$[*] ? (@ like_regex \"\\\\ma\\\\M\" flag \"i\")"), "\"A b\"")
+    assert_eq(q("[\"x\\ny\"]", "$[*] ? (@ like_regex \"^y\" flag \"m\")"), "\"x\\ny\"")
+    assert_eq(q("[\"x\\ny\"]", "$[*] ? (@ like_regex \"^y\")"), "")
+    assert_eq(q("[\"(a)\\\\1\"]", "$[*] ? (@ like_regex \"(a)\\\\1\" flag \"q\")"), "\"(a)\\\\1\"")
+
 // ---- comparisons
 
 @test

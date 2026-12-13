@@ -1,7 +1,7 @@
 module sh.sysl.json.path
 
 import sh.sysl.json.{Decimal, DecimalError, decimal_of_parts, parse_decimal, quoted}
-import sh.sysl.regex.{RegexError, RegexFlags, Syntax, regex_compile_with}
+import sh.sysl.regex.{RegexError, RegexFlags, regex_are_default_flags, regex_compile_with}
 import sysl.buf.{Buf, buf}
 import sysl.math.bigint.{parse_radix, to_string}
 import sysl.text.{StrBuilder, char_from_u32, str_builder}
@@ -170,9 +170,17 @@ struct JpRegexFlags derives Eq
     quote: bool
 
     /** The options the pattern compiles under, as PostgreSQL's `jspConvertRegexFlags` gives them. */
-    regex_flags(self) -> RegexFlags =
-        if self.quote then RegexFlags(Syntax.Are, self.icase, false, false, false, true, false)
-        else RegexFlags(Syntax.Are, self.icase, !self.dotall, self.multiline, false, false, false)
+    regex_flags(self) -> RegexFlags
+        var f = regex_are_default_flags()
+        f.icase = self.icase
+
+        if self.quote
+            f.literal = true
+        else
+            f.dot_stops_nl = !self.dotall
+            f.anchors_at_nl = self.multiline
+
+        f
 
     /** Whether no flag is set. */
     is_empty(self) -> bool = !self.icase && !self.dotall && !self.multiline && !self.wspace && !self.quote
